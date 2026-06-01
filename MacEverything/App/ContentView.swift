@@ -1,5 +1,6 @@
 import SwiftUI
 import Quartz
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var viewModel = SearchViewModel()
@@ -287,92 +288,104 @@ struct ContentView: View {
                     .padding(.vertical, 4)
                 }
 
-                if !viewModel.displayItems.isEmpty {
-                    ResultHeaderView(viewModel: viewModel)
-                        .environmentObject(columnLayout)
-                        .padding(.horizontal, 8)
-                }
+                // Header + rows share a horizontal ScrollView so columns can exceed
+                // the window width; the header stays pinned above the vertically
+                // scrolling rows and both use the same totalWidth to scroll in sync.
+                ScrollView(.horizontal, showsIndicators: true) {
+                    let totalWidth = columnLayout.totalWidth(settings, zoom: CGFloat(settings.viewZoomLevel))
+                    VStack(spacing: 0) {
+                        if !viewModel.displayItems.isEmpty {
+                            ResultHeaderView(viewModel: viewModel, totalWidth: totalWidth)
+                                .environmentObject(columnLayout)
+                        }
 
-                ScrollViewReader { scrollProxy in
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(viewModel.displayItems) { item in
-                                ResultRow(
-                                    item: item,
-                                    hints: viewModel.highlightHints,
-                                    isSelected: viewModel.selectedItemIDs.contains(item.id),
-                                    requestedRename: viewModel.renameRequestedItemID == item.id,
-                                    selectedItems: viewModel.selectedItemsInDisplayOrder(),
-                                    onSelect: { extending, toggling in
-                                        viewModel.select(item, extending: extending, toggling: toggling)
-                                        resultListFocused = true
-                                        isSearchFieldFocused = false
-                                    },
-                                    onRenameComplete: {
-                                        viewModel.renameRequestedItemID = nil
-                                    },
-                                    onRenameSuccess: { oldID, newName in
-                                        viewModel.updateItemName(oldID: oldID, newName: newName)
-                                    },
-                                    onDeleteItems: { ids in
-                                        for id in ids {
-                                            viewModel.removeItemFromResults(id: id)
+                        ScrollViewReader { scrollProxy in
+                            ScrollView(.vertical) {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(viewModel.displayItems) { item in
+                                        ResultRow(
+                                            item: item,
+                                            hints: viewModel.highlightHints,
+                                            isSelected: viewModel.selectedItemIDs.contains(item.id),
+                                            requestedRename: viewModel.renameRequestedItemID == item.id,
+                                            selectedItems: viewModel.selectedItemsInDisplayOrder(),
+                                            onSelect: { extending, toggling in
+                                                viewModel.select(item, extending: extending, toggling: toggling)
+                                                resultListFocused = true
+                                                isSearchFieldFocused = false
+                                            },
+                                            onRenameComplete: {
+                                                viewModel.renameRequestedItemID = nil
+                                            },
+                                            onRenameSuccess: { oldID, newName in
+                                                viewModel.updateItemName(oldID: oldID, newName: newName)
+                                            },
+                                            onDeleteItems: { ids in
+                                                for id in ids {
+                                                    viewModel.removeItemFromResults(id: id)
+                                                }
+                                            }
+                                        )
+                                            .environmentObject(columnLayout)
+                                            .frame(width: totalWidth, alignment: .leading)
+                                            .padding(.vertical, 2)
+                                            .id(item.id)
+                                    }
+                                    if viewModel.hasMoreResults {
+                                        HStack {
+                                            Spacer()
+                                            ProgressView()
+                                                .controlSize(.small)
+                                            Text(L10n.tr("Loading more results..."))
+                                                .font(.callout)
+                                                .foregroundColor(.secondary)
+                                            Spacer()
+                                        }
+                                        .padding(.vertical, 8)
+                                        .onAppear {
+                                            viewModel.loadMore()
                                         }
                                     }
+                                }
+                            }
+                            .id(scrollViewID)
+                            .accessibilityIdentifier("fileResultsList")
+                            .animation(.easeInOut(duration: 0.25), value: viewModel.showingRecent)
+                            .background(
+                                ResultListKeyHandler(
+                                    viewModel: viewModel,
+                                    wantsFocus: $resultListFocused,
+                                    onReturnFocusToSearch: {
+                                        resultListFocused = false
+                                        isSearchFieldFocused = true
+                                    },
+                                    onEscape: {
+                                        handleEscape()
+                                    },
+                                    onForwardCharacter: { chars in
+                                        resultListFocused = false
+                                        viewModel.searchText += chars
+                                        isSearchFieldFocused = true
+                                    }
                                 )
-                                    .environmentObject(columnLayout)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .id(item.id)
-                            }
-                            if viewModel.hasMoreResults {
-                                HStack {
-                                    Spacer()
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text(L10n.tr("Loading more results..."))
-                                        .font(.callout)
-                                        .foregroundColor(.secondary)
-                                    Spacer()
-                                }
-                                .padding(.vertical, 8)
-                                .onAppear {
-                                    viewModel.loadMore()
+                                .frame(width: 0, height: 0)
+                            )
+                            .onChange(of: viewModel.selectedItemID) {
+                                if let id = viewModel.selectedItemID {
+                                    // Scroll only enough to reveal the selection. Using
+                                    // anchor:.center would yank every click to the middle
+                                    // even when the row is already fully visible.
+                                    scrollProxy.scrollTo(id)
                                 }
                             }
                         }
                     }
-                    .id(scrollViewID)
-                    .accessibilityIdentifier("fileResultsList")
-                    .animation(.easeInOut(duration: 0.25), value: viewModel.showingRecent)
-                    .background(
-                        ResultListKeyHandler(
-                            viewModel: viewModel,
-                            wantsFocus: $resultListFocused,
-                            onReturnFocusToSearch: {
-                                resultListFocused = false
-                                isSearchFieldFocused = true
-                            },
-                            onEscape: {
-                                handleEscape()
-                            },
-                            onForwardCharacter: { chars in
-                                resultListFocused = false
-                                viewModel.searchText += chars
-                                isSearchFieldFocused = true
-                            }
-                        )
-                        .frame(width: 0, height: 0)
-                    )
-                    .onChange(of: viewModel.selectedItemID) {
-                        if let id = viewModel.selectedItemID {
-                            // Scroll only enough to reveal the selection. Using
-                            // anchor:.center would yank every click to the middle
-                            // even when the row is already fully visible.
-                            scrollProxy.scrollTo(id)
-                        }
-                    }
+                    .frame(width: totalWidth, alignment: .leading)
                 }
+                .frame(maxHeight: .infinity)
+                .padding(.horizontal, 8)
+
+                SelectionInfoBar(viewModel: viewModel)
 
                 if viewModel.totalMatches > 0 {
                     HStack {
@@ -485,78 +498,21 @@ private struct ResultHeaderView: View {
     @ObservedObject private var settings = AppSettings.shared
     @EnvironmentObject private var columnLayout: ResultColumnLayout
 
+    let totalWidth: CGFloat
+    @State private var dropTargetColumn: ResultColumn?
+
     var body: some View {
         let zoom = CGFloat(settings.viewZoomLevel)
-        GeometryReader { proxy in
-            let widths = columnLayout.resolvedWidths(
-                showPath: settings.showPath,
-                showExtension: settings.showExtension,
-                showSize: settings.showSize,
-                showModifiedDate: settings.showModifiedDate,
-                showAccessDate: settings.showAccessDate,
-                showCreationDate: settings.showCreationDate,
-                showFileType: settings.showFileType,
-                zoom: zoom,
-                availableWidth: proxy.size.width
-            )
-
-            HStack(spacing: 0) {
-                columnButton(L10n.tr("Name"), field: .name, width: widths.name)
-                    .resizableColumn(width: $columnLayout.nameWidth,
-                                     range: ResultColumnLayout.nameWidthRange)
-
-                if settings.showPath {
-                    columnSeparator
-                    columnButton(L10n.tr("Path"), field: .path, width: widths.path)
-                        .resizableColumn(width: $columnLayout.pathWidth,
-                                         range: ResultColumnLayout.pathWidthRange)
-                }
-
-                if settings.showExtension {
-                    columnSeparator
-                    columnButton(L10n.tr("Ext"), field: .ext, width: widths.ext)
-                        .resizableColumn(width: $columnLayout.extWidth,
-                                         range: ResultColumnLayout.extWidthRange)
-                }
-
-                if settings.showSize {
-                    columnSeparator
-                    columnButton(L10n.tr("Size"), field: .size, width: widths.size, alignment: .trailing)
-                        .resizableColumn(width: $columnLayout.sizeWidth,
-                                         range: ResultColumnLayout.sizeWidthRange)
-                }
-
-                if settings.showModifiedDate {
-                    columnSeparator
-                    columnButton(L10n.tr("Modified Date"), field: .modified, width: widths.modified)
-                        .resizableColumn(width: $columnLayout.modifiedWidth,
-                                         range: ResultColumnLayout.modifiedWidthRange)
-                }
-
-                if settings.showAccessDate {
-                    columnSeparator
-                    columnLabel(L10n.tr("Accessed Date"), width: widths.accessed)
-                        .resizableColumn(width: $columnLayout.accessedWidth,
-                                         range: ResultColumnLayout.accessedWidthRange)
-                }
-
-                if settings.showCreationDate {
-                    columnSeparator
-                    columnLabel(L10n.tr("Created Date"), width: widths.created)
-                        .resizableColumn(width: $columnLayout.createdWidth,
-                                         range: ResultColumnLayout.createdWidthRange)
-                }
-
-                if settings.showFileType {
-                    columnSeparator
-                    columnLabel(L10n.tr("Kind"), width: widths.fileType)
-                        .resizableColumn(width: $columnLayout.fileTypeWidth,
-                                         range: ResultColumnLayout.fileTypeWidthRange)
-                }
+        HStack(spacing: ResultColumnLayout.columnSpacing) {
+            ForEach(columnLayout.visibleColumns(settings)) { column in
+                headerCell(for: column, zoom: zoom)
+                    .frame(width: columnLayout.width(column, zoom: zoom), alignment: column.alignment)
+                    .resizableColumn(width: columnLayout.widthBinding(column),
+                                     range: column.widthRange)
             }
-            .padding(.horizontal, 6)
         }
-        .frame(height: 22 * zoom)
+        .padding(.horizontal, ResultColumnLayout.rowHorizontalPadding)
+        .frame(width: totalWidth, height: 22 * zoom, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor))
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -565,63 +521,175 @@ private struct ResultHeaderView: View {
         }
     }
 
-    private var columnSeparator: some View {
-        ZStack {
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor).opacity(0.55))
-                .frame(width: 1)
-                .padding(.vertical, 3)
-        }
-        .frame(width: 10)
-    }
-
     @ViewBuilder
-    private func columnButton(
-        _ title: String,
-        field: SortField,
-        width: CGFloat? = nil,
-        alignment: Alignment = .leading
-    ) -> some View {
-        let zoom = CGFloat(settings.viewZoomLevel)
-        Button {
-            viewModel.sortBy(field)
-        } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                    .lineLimit(1)
-                if settings.sortField == field {
-                    Image(systemName: settings.sortAscending ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 9 * zoom))
+    private func headerCell(for column: ResultColumn, zoom: CGFloat) -> some View {
+        let base = columnContent(for: column, zoom: zoom)
+            .overlay(alignment: .leading) {
+                // Drop indicator: a bar on the leading edge where the column lands.
+                if dropTargetColumn == column {
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(width: 2)
                 }
             }
-            .font(.system(size: 11 * zoom))
-            .foregroundColor(.secondary)
-            .padding(.horizontal, 5)
-            .frame(width: width, alignment: alignment)
-            .frame(maxWidth: width == nil ? .infinity : nil, alignment: alignment)
-            .frame(height: 22 * zoom, alignment: alignment)
-            .background(settings.sortField == field ? Color.accentColor.opacity(0.10) : Color.clear)
-            .contentShape(Rectangle())
+
+        if column == .fixedLeading {
+            // Name is fixed first and is neither draggable nor a drop target.
+            base
+        } else {
+            base
+                .draggable(column.rawValue) {
+                    Text(column.title)
+                        .font(.system(size: 11 * zoom))
+                        .padding(4)
+                        .background(Color(nsColor: .controlBackgroundColor))
+                }
+                .dropDestination(for: String.self) { items, _ in
+                    dropTargetColumn = nil
+                    guard let raw = items.first, let dragged = ResultColumn(rawValue: raw) else { return false }
+                    columnLayout.move(dragged, before: column)
+                    return true
+                } isTargeted: { targeted in
+                    dropTargetColumn = targeted ? column : (dropTargetColumn == column ? nil : dropTargetColumn)
+                }
         }
-        .buttonStyle(.plain)
     }
 
     @ViewBuilder
-    private func columnLabel(
-        _ title: String,
-        width: CGFloat? = nil,
-        alignment: Alignment = .leading
-    ) -> some View {
-        let zoom = CGFloat(settings.viewZoomLevel)
-        Text(title)
-            .lineLimit(1)
-            .font(.system(size: 11 * zoom))
-            .foregroundColor(.secondary)
-            .padding(.horizontal, 5)
-            .frame(width: width, alignment: alignment)
-            .frame(maxWidth: width == nil ? .infinity : nil, alignment: alignment)
-            .frame(height: 22 * zoom, alignment: alignment)
-            .contentShape(Rectangle())
+    private func columnContent(for column: ResultColumn, zoom: CGFloat) -> some View {
+        if let field = column.sortField {
+            Button {
+                viewModel.sortBy(field)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(column.title)
+                        .lineLimit(1)
+                    if settings.sortField == field {
+                        Image(systemName: settings.sortAscending ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9 * zoom))
+                    }
+                }
+                .font(.system(size: 11 * zoom))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 5)
+                .frame(maxWidth: .infinity, alignment: column.alignment)
+                .frame(height: 22 * zoom, alignment: column.alignment)
+                .background(settings.sortField == field ? Color.accentColor.opacity(0.10) : Color.clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            Text(column.title)
+                .lineLimit(1)
+                .font(.system(size: 11 * zoom))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 5)
+                .frame(maxWidth: .infinity, alignment: column.alignment)
+                .frame(height: 22 * zoom, alignment: column.alignment)
+                .contentShape(Rectangle())
+        }
+    }
+}
+
+/// Bottom status bar summarizing the current selection. For a single file it
+/// shows the fields that are currently enabled in the results view, joined with
+/// " ｜ "; for a multi-selection it shows the object count and combined size.
+private struct SelectionInfoBar: View {
+    @ObservedObject var viewModel: SearchViewModel
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        let items = viewModel.selectedItemsInDisplayOrder()
+        Group {
+            if !items.isEmpty {
+                HStack(spacing: 0) {
+                    Text(summary(for: items))
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(summary(for: items))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor).opacity(0.6))
+                        .frame(height: 1)
+                }
+                .accessibilityIdentifier("selectionInfoBar")
+            }
+        }
+    }
+
+    private func summary(for items: [FileItem]) -> String {
+        guard items.count == 1, let item = items.first else {
+            let count = L10n.tr("%d objects", items.count)
+            let totalSize = items.reduce(UInt64(0)) { $0 + ($1.type == 1 ? $1.size : 0) }
+            guard totalSize > 0 else { return count }
+            return [count, formatSize(totalSize)].joined(separator: " ｜ ")
+        }
+
+        var segments: [String] = [L10n.tr("%d objects", 1)]
+        // Modified time is always shown.
+        segments.append(formatDate(item.modTime))
+
+        // Creation / access times read live for the single selected file only.
+        if settings.showCreationDate || settings.showAccessDate {
+            let values = try? URL(fileURLWithPath: item.fullPath)
+                .resourceValues(forKeys: [.creationDateKey, .contentAccessDateKey])
+            if settings.showCreationDate {
+                segments.append(values?.creationDate.map(formatDate) ?? "—")
+            }
+            if settings.showAccessDate {
+                segments.append(values?.contentAccessDate.map(formatDate) ?? "—")
+            }
+        }
+        if settings.showExtension, !item.fileExtension.isEmpty {
+            segments.append(item.fileExtension)
+        }
+        if settings.showSize, item.type == 1, item.size > 0 {
+            segments.append(formatSize(item.size))
+        }
+        if settings.showFileType {
+            segments.append(fileTypeDescription(for: item))
+        }
+        if settings.showPath {
+            segments.append(item.path)
+        }
+        return segments.joined(separator: " ｜ ")
+    }
+
+    private func formatSize(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+    }
+
+    private func formatDate(_ modTime: time_t) -> String {
+        Date(timeIntervalSince1970: TimeInterval(modTime))
+            .formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func formatDate(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func fileTypeDescription(for item: FileItem) -> String {
+        switch item.type {
+        case 2: return L10n.tr("Folder")
+        case 3: return L10n.tr("Alias")
+        case 5: return L10n.tr("Application")
+        default: break
+        }
+        if item.name.hasSuffix(".app") { return L10n.tr("Application") }
+        let ext = (item.name as NSString).pathExtension
+        if !ext.isEmpty,
+           let utType = UTType(filenameExtension: ext),
+           let description = utType.localizedDescription {
+            return description
+        }
+        return ext.isEmpty ? "—" : ext.uppercased()
     }
 }
 

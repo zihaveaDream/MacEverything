@@ -86,107 +86,26 @@ struct ResultRow: View {
 
     var body: some View {
         let dense = settings.resultDensity == .compact
-        GeometryReader { proxy in
-            rowContent(dense: dense, widths: columnLayout.resolvedWidths(
-                showPath: settings.showPath,
-                showExtension: settings.showExtension,
-                showSize: settings.showSize,
-                showModifiedDate: settings.showModifiedDate,
-                showAccessDate: settings.showAccessDate,
-                showCreationDate: settings.showCreationDate,
-                showFileType: settings.showFileType,
-                zoom: zoom,
-                availableWidth: proxy.size.width
-            ))
-        }
-        .frame(height: (dense ? 28 : 38) * zoom)
-        .accessibilityIdentifier("resultRow")
+        rowContent(dense: dense)
+            .frame(height: (dense ? 28 : 38) * zoom)
+            .accessibilityIdentifier("resultRow")
     }
 
-    private func rowContent(dense: Bool, widths: ResolvedResultColumnWidths) -> some View {
+    private func rowContent(dense: Bool) -> some View {
         let highlighted = highlightCrossMatches(
             path: item.path, name: item.name, hints: hints,
             nameFont: secondaryFont, nameColor: .primary,
             pathFont: secondaryFont, pathColor: .secondary)
         let iconSize = (dense ? 18 : 22) * zoom
 
-        return HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                fileIcon(for: item)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: iconSize, height: iconSize)
-                if isActivelyRenaming {
-                    RenameTextField(text: $editingName,
-                                    onCommit: { commitRename() },
-                                    onCancel: { cancelRename() })
-                } else {
-                    highlighted.nameText.lineLimit(1)
-                        .help(item.name)
-                }
-            }
-            .frame(width: widths.name, alignment: .leading)
-
-            if settings.showPath {
-                highlighted.pathText
-                    .lineLimit(1)
-                    .help(item.path)
-                    .frame(width: widths.path, alignment: .leading)
-            }
-
-            if settings.showExtension {
-                Text(item.fileExtension)
-                    .font(secondaryFont)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .help(item.fileExtension)
-                    .frame(width: widths.ext, alignment: .leading)
-            }
-
-            if settings.showSize {
-                Text(item.type == 1 && item.size > 0 ? formatSize(item.size) : "")
-                    .font(secondaryFont)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .frame(width: widths.size, alignment: .trailing)
-            }
-
-            if settings.showModifiedDate {
-                Text(formatDate(item.modTime))
-                    .font(secondaryFont)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .frame(width: widths.modified, alignment: .leading)
-            }
-
-            if settings.showAccessDate {
-                Text(accessDateText ?? "—")
-                    .font(secondaryFont)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .frame(width: widths.accessed, alignment: .leading)
-            }
-
-            if settings.showCreationDate {
-                Text(creationDateText ?? "—")
-                    .font(secondaryFont)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .frame(width: widths.created, alignment: .leading)
-            }
-
-            if settings.showFileType {
-                Text(fileTypeDescription)
-                    .font(secondaryFont)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .help(fileTypeDescription)
-                    .frame(width: widths.fileType, alignment: .leading)
+        return HStack(spacing: ResultColumnLayout.columnSpacing) {
+            ForEach(columnLayout.visibleColumns(settings)) { column in
+                cell(for: column, highlighted: highlighted, iconSize: iconSize)
+                    .frame(width: columnLayout.width(column, zoom: zoom), alignment: column.alignment)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, (dense ? 2 : 5) * zoom)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, ResultColumnLayout.rowHorizontalPadding)
         .task(id: lazyDateTaskID) {
             loadLazyDatesIfNeeded()
         }
@@ -257,6 +176,66 @@ struct ResultRow: View {
 
     private func fileIcon(for item: FileItem) -> Image {
         Image(nsImage: FileIconCache.shared.icon(for: item))
+    }
+
+    /// Renders a single column's content for this row.
+    @ViewBuilder
+    private func cell(for column: ResultColumn,
+                      highlighted: (nameText: Text, pathText: Text),
+                      iconSize: CGFloat) -> some View {
+        switch column {
+        case .name:
+            HStack(spacing: 8) {
+                fileIcon(for: item)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: iconSize, height: iconSize)
+                if isActivelyRenaming {
+                    RenameTextField(text: $editingName,
+                                    onCommit: { commitRename() },
+                                    onCancel: { cancelRename() })
+                } else {
+                    highlighted.nameText.lineLimit(1)
+                        .help(item.name)
+                }
+            }
+        case .path:
+            highlighted.pathText
+                .lineLimit(1)
+                .help(item.path)
+        case .ext:
+            Text(item.fileExtension)
+                .font(secondaryFont)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .help(item.fileExtension)
+        case .size:
+            Text(item.type == 1 && item.size > 0 ? formatSize(item.size) : "")
+                .font(secondaryFont)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        case .modified:
+            Text(formatDate(item.modTime))
+                .font(secondaryFont)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        case .accessed:
+            Text(accessDateText ?? "—")
+                .font(secondaryFont)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        case .created:
+            Text(creationDateText ?? "—")
+                .font(secondaryFont)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        case .fileType:
+            Text(fileTypeDescription)
+                .font(secondaryFont)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .help(fileTypeDescription)
+        }
     }
 
     private var rowBackground: Color {
@@ -435,85 +414,202 @@ struct ResultRow: View {
     }
 }
 
-struct ResolvedResultColumnWidths {
-    let name: CGFloat
-    let path: CGFloat
-    let ext: CGFloat
-    let size: CGFloat
-    let modified: CGFloat
-    let accessed: CGFloat
-    let created: CGFloat
-    let fileType: CGFloat
+/// Identifies a result column. Centralizes the column's title, width range,
+/// stored-width key, sortability, alignment and visibility toggle so that both
+/// the header and the rows render from a single ordered source of truth.
+enum ResultColumn: String, CaseIterable, Identifiable, Codable {
+    case name
+    case path
+    case ext
+    case size
+    case modified
+    case accessed
+    case created
+    case fileType
+
+    var id: String { rawValue }
+
+    /// `name` is always the first column and cannot be reordered or hidden.
+    static let fixedLeading: ResultColumn = .name
+
+    var title: String {
+        switch self {
+        case .name: return L10n.tr("Name")
+        case .path: return L10n.tr("Path")
+        case .ext: return L10n.tr("Ext")
+        case .size: return L10n.tr("Size")
+        case .modified: return L10n.tr("Modified Date")
+        case .accessed: return L10n.tr("Accessed Date")
+        case .created: return L10n.tr("Created Date")
+        case .fileType: return L10n.tr("Kind")
+        }
+    }
+
+    var widthRange: ClosedRange<CGFloat> {
+        switch self {
+        case .name: return 160...520
+        case .path: return 180...800
+        case .ext: return 52...120
+        case .size: return 72...150
+        case .modified: return 120...240
+        case .accessed: return 120...240
+        case .created: return 120...240
+        case .fileType: return 100...240
+        }
+    }
+
+    var defaultWidth: CGFloat {
+        switch self {
+        case .name: return 260
+        case .path: return 260
+        case .ext: return 68
+        case .size: return 92
+        case .modified: return 150
+        case .accessed: return 150
+        case .created: return 150
+        case .fileType: return 130
+        }
+    }
+
+    /// Sortable columns map to a `SortField`; the rest return nil.
+    var sortField: SortField? {
+        switch self {
+        case .name: return .name
+        case .path: return .path
+        case .ext: return .ext
+        case .size: return .size
+        case .modified: return .modified
+        case .accessed, .created, .fileType: return nil
+        }
+    }
+
+    var alignment: Alignment {
+        self == .size ? .trailing : .leading
+    }
+
+    /// Whether the column is currently shown, given the display toggles.
+    /// `name` is always visible.
+    func isVisible(_ settings: AppSettings) -> Bool {
+        switch self {
+        case .name: return true
+        case .path: return settings.showPath
+        case .ext: return settings.showExtension
+        case .size: return settings.showSize
+        case .modified: return settings.showModifiedDate
+        case .accessed: return settings.showAccessDate
+        case .created: return settings.showCreationDate
+        case .fileType: return settings.showFileType
+        }
+    }
 }
 
 final class ResultColumnLayout: ObservableObject {
-    static let nameWidthRange: ClosedRange<CGFloat> = 160...520
-    static let pathWidthRange: ClosedRange<CGFloat> = 180...800
-    static let extWidthRange: ClosedRange<CGFloat> = 52...120
-    static let sizeWidthRange: ClosedRange<CGFloat> = 72...150
-    static let modifiedWidthRange: ClosedRange<CGFloat> = 120...240
-    static let accessedWidthRange: ClosedRange<CGFloat> = 120...240
-    static let createdWidthRange: ClosedRange<CGFloat> = 120...240
-    static let fileTypeWidthRange: ClosedRange<CGFloat> = 100...240
+    /// Spacing between adjacent columns, matching the row HStack spacing.
+    static let columnSpacing: CGFloat = 10
+    /// Horizontal padding applied to each row's content HStack.
+    static let rowHorizontalPadding: CGFloat = 6
 
-    @Published var nameWidth: CGFloat = 260
-    @Published var pathWidth: CGFloat = 260
-    @Published var extWidth: CGFloat = 68
-    @Published var sizeWidth: CGFloat = 92
-    @Published var modifiedWidth: CGFloat = 150
-    @Published var accessedWidth: CGFloat = 150
-    @Published var createdWidth: CGFloat = 150
-    @Published var fileTypeWidth: CGFloat = 130
-
-    func resolvedWidths(showPath: Bool,
-                        showExtension: Bool,
-                        showSize: Bool,
-                        showModifiedDate: Bool,
-                        showAccessDate: Bool,
-                        showCreationDate: Bool,
-                        showFileType: Bool,
-                        zoom: CGFloat,
-                        availableWidth: CGFloat) -> ResolvedResultColumnWidths {
-        let ext = extWidth * zoom
-        let size = sizeWidth * zoom
-        let modified = modifiedWidth * zoom
-        let accessed = accessedWidth * zoom
-        let created = createdWidth * zoom
-        let fileType = fileTypeWidth * zoom
-        let name = nameWidth * zoom
-
-        let visibleColumns = 1 + (showPath ? 1 : 0) + (showExtension ? 1 : 0) + (showSize ? 1 : 0)
-            + (showModifiedDate ? 1 : 0) + (showAccessDate ? 1 : 0) + (showCreationDate ? 1 : 0) + (showFileType ? 1 : 0)
-        let interColumnSpace = CGFloat(max(0, visibleColumns - 1)) * 10
-        let contentWidth = max(0, availableWidth - 12)
-        let fixedTrailingWidth = (showExtension ? ext : 0) + (showSize ? size : 0) + (showModifiedDate ? modified : 0)
-            + (showAccessDate ? accessed : 0) + (showCreationDate ? created : 0) + (showFileType ? fileType : 0)
-
-        if showPath {
-            let remainingPathWidth = contentWidth - interColumnSpace - name - fixedTrailingWidth
-            return ResolvedResultColumnWidths(
-                name: name,
-                path: max(Self.pathWidthRange.lowerBound * zoom, remainingPathWidth),
-                ext: ext,
-                size: size,
-                modified: modified,
-                accessed: accessed,
-                created: created,
-                fileType: fileType
-            )
+    private enum Key {
+        static let columnOrder = "settings.resultColumnOrder"
+        static func width(_ column: ResultColumn) -> String {
+            "settings.resultColumnWidth.\(column.rawValue)"
         }
+    }
 
-        let remainingNameWidth = contentWidth - interColumnSpace - fixedTrailingWidth
-        return ResolvedResultColumnWidths(
-            name: max(Self.nameWidthRange.lowerBound * zoom, max(name, remainingNameWidth)),
-            path: pathWidth * zoom,
-            ext: ext,
-            size: size,
-            modified: modified,
-            accessed: accessed,
-            created: created,
-            fileType: fileType
+    /// Persisted display order. `name` is forced to the front; the remaining
+    /// columns follow in the user's chosen order.
+    @Published var columnOrder: [ResultColumn] { didSet { saveColumnOrder() } }
+    /// Per-column stored width (unscaled).
+    @Published var widths: [ResultColumn: CGFloat] { didSet { saveWidths(oldValue) } }
+
+    private let defaults = UserDefaults.standard
+    private var isLoading = false
+
+    init() {
+        isLoading = true
+        // Load persisted widths, falling back to per-column defaults.
+        var loadedWidths: [ResultColumn: CGFloat] = [:]
+        for column in ResultColumn.allCases {
+            let stored = defaults.object(forKey: Key.width(column)) as? Double
+            let value = stored.map { CGFloat($0) } ?? column.defaultWidth
+            loadedWidths[column] = clamped(value, column.widthRange.lowerBound, column.widthRange.upperBound)
+        }
+        widths = loadedWidths
+
+        // Load persisted order, then normalize (name first, dedupe, append any new columns).
+        let storedOrder = (defaults.stringArray(forKey: Key.columnOrder) ?? [])
+            .compactMap { ResultColumn(rawValue: $0) }
+        columnOrder = Self.normalizedOrder(storedOrder)
+        isLoading = false
+    }
+
+    /// Ensures `name` is first, removes duplicates, and appends any columns
+    /// missing from the stored order (e.g. after an app update adds a column).
+    private static func normalizedOrder(_ order: [ResultColumn]) -> [ResultColumn] {
+        var result: [ResultColumn] = [.fixedLeading]
+        var seen: Set<ResultColumn> = [.fixedLeading]
+        for column in order where column != .fixedLeading && !seen.contains(column) {
+            result.append(column)
+            seen.insert(column)
+        }
+        for column in ResultColumn.allCases where !seen.contains(column) {
+            result.append(column)
+            seen.insert(column)
+        }
+        return result
+    }
+
+    /// Columns in display order that are currently visible.
+    func visibleColumns(_ settings: AppSettings) -> [ResultColumn] {
+        columnOrder.filter { $0.isVisible(settings) }
+    }
+
+    /// Width of a single column, scaled by zoom.
+    func width(_ column: ResultColumn, zoom: CGFloat) -> CGFloat {
+        (widths[column] ?? column.defaultWidth) * zoom
+    }
+
+    /// Total content width = sum of visible column widths + inter-column spacing
+    /// + the row's horizontal padding on both sides. Used to size both the
+    /// header and the rows so they scroll horizontally in sync.
+    func totalWidth(_ settings: AppSettings, zoom: CGFloat) -> CGFloat {
+        let visible = visibleColumns(settings)
+        let columnsWidth = visible.reduce(CGFloat(0)) { $0 + width($1, zoom: zoom) }
+        let spacing = CGFloat(max(0, visible.count - 1)) * Self.columnSpacing
+        return columnsWidth + spacing + Self.rowHorizontalPadding * 2
+    }
+
+    /// A binding to a column's stored (unscaled) width, clamped to its range.
+    func widthBinding(_ column: ResultColumn) -> Binding<CGFloat> {
+        Binding(
+            get: { self.widths[column] ?? column.defaultWidth },
+            set: { self.widths[column] = clamped($0, column.widthRange.lowerBound, column.widthRange.upperBound) }
         )
+    }
+
+    /// Move a non-fixed column to land before `target` (or to the end when nil).
+    func move(_ column: ResultColumn, before target: ResultColumn?) {
+        guard column != .fixedLeading, column != target else { return }
+        var order = columnOrder
+        order.removeAll { $0 == column }
+        if let target, let index = order.firstIndex(of: target) {
+            order.insert(column, at: index)
+        } else {
+            order.append(column)
+        }
+        columnOrder = Self.normalizedOrder(order)
+    }
+
+    private func saveColumnOrder() {
+        guard !isLoading else { return }
+        defaults.set(columnOrder.map(\.rawValue), forKey: Key.columnOrder)
+    }
+
+    private func saveWidths(_ oldValue: [ResultColumn: CGFloat]) {
+        guard !isLoading else { return }
+        for (column, value) in widths where oldValue[column] != value {
+            defaults.set(Double(value), forKey: Key.width(column))
+        }
     }
 }
 
