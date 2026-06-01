@@ -16,7 +16,7 @@
 <p align="center">
   <a href="#installation"><img src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple" alt="macOS 14+" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
-  <a href="#testing"><img src="https://img.shields.io/badge/tests-79%20modules-brightgreen" alt="79 test modules" /></a>
+  <a href="#testing"><img src="https://img.shields.io/badge/tests-80%20modules-brightgreen" alt="80 test modules" /></a>
   <a href="#ai-tool-integration-mcp"><img src="https://img.shields.io/badge/MCP-compatible-blueviolet" alt="MCP Compatible" /></a>
 </p>
 
@@ -117,7 +117,8 @@ Type `infile:keyword` to search file contents — results include highlighted co
 - **Smart highlighting** — matches highlighted in search results, AST-aware: correctly handles glob wildcards, regex, case sensitivity, NOT exclusions, and other complex patterns
 - **Quick filters** — filter the current result set by files, folders, apps, documents, images, code, or archives; if a selected filter makes the current query empty, MacEverything falls back to all results so the search does not look broken
 - **Path filter** — narrow the current result set by a path fragment, useful when a broad query spans many directories
-- **Configurable result columns** — sort by name, extension, path, size, or modified date; extension/path/size/date columns can be shown or hidden, and column widths are resizable
+- **Configurable result columns** — sort by name, extension, path, size, or modified date; extension/path/size/date columns can be shown or hidden, with optional accessed-date, created-date, and file-type columns, and column widths are resizable
+- **View zoom** — Cmd +/- to zoom the result view in or out, Cmd 0 to reset; the zoom level is remembered
 - **Drag & drop** — drag files directly from search results to Finder, VS Code, Xcode, or any application
 - **Keyboard and context actions** — Enter can open or rename the selected result; supports arrow-key selection, result-list focus, and context actions for Open / Reveal in Finder / Copy Path
 - **Cmd+Click** — quickly locate files in Finder

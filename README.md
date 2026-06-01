@@ -16,7 +16,7 @@
 <p align="center">
   <a href="#安装"><img src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple" alt="macOS 14+" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
-  <a href="#测试体系"><img src="https://img.shields.io/badge/tests-79%20modules-brightgreen" alt="79 test modules" /></a>
+  <a href="#测试体系"><img src="https://img.shields.io/badge/tests-80%20modules-brightgreen" alt="80 test modules" /></a>
   <a href="#ai-工具集成-mcp"><img src="https://img.shields.io/badge/MCP-compatible-blueviolet" alt="MCP Compatible" /></a>
 </p>
 
@@ -117,7 +117,8 @@
 - **智能高亮** — 搜索结果中匹配部分高亮标记，基于 AST 感知：正确处理 glob 通配符、正则、大小写、NOT 排除等复杂场景
 - **快速过滤器** — 结果列表上方可一键筛选文件、文件夹、应用、文档、图片、代码和压缩包；当过滤器导致当前查询无结果时自动回到全部结果，避免误以为搜索失败
 - **路径过滤器** — 可在当前搜索结果内继续按路径片段过滤，适合在大结果集中快速缩小目录范围
-- **可配置结果列** — 支持按名称、扩展名、路径、大小、修改日期排序，扩展名/路径/大小/日期列可显示或隐藏，列宽可拖拽调整
+- **可配置结果列** — 支持按名称、扩展名、路径、大小、修改日期排序；扩展名/路径/大小/日期列可显示或隐藏，并可额外显示访问日期、创建日期、文件类型列，列宽可拖拽调整
+- **视图缩放** — Cmd +/- 放大或缩小结果视图，Cmd 0 重置，缩放比例自动保存
 - **拖放** — 直接从搜索结果拖放文件到 Finder、VS Code、Xcode 等任意应用
 - **键盘与右键操作** — Enter 可配置为打开文件或重命名；支持方向键选择、结果列表聚焦、右键打开 / 在 Finder 中显示 / 复制路径
 - **Cmd+Click** — 快速在 Finder 中定位文件
