@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Quartz
+import UniformTypeIdentifiers
 
 /// Shared icon cache to avoid repeated NSWorkspace.shared.icon(forFile:) calls.
 /// - App bundles (type=5): cached by full path (each app has a unique icon)
@@ -74,6 +75,14 @@ struct ResultRow: View {
     @State private var lastSelectTime: Date?
     @State private var renameError: String?
     @State private var showRenameError = false
+    @State private var accessDateText: String?
+    @State private var creationDateText: String?
+
+    // Approximate point sizes for semantic fonts, scaled by the zoom factor.
+    private static let subheadlinePointSize: CGFloat = 13
+
+    private var zoom: CGFloat { CGFloat(settings.viewZoomLevel) }
+    private var secondaryFont: Font { .system(size: Self.subheadlinePointSize * zoom) }
 
     var body: some View {
         let dense = settings.resultDensity == .compact
@@ -83,25 +92,30 @@ struct ResultRow: View {
                 showExtension: settings.showExtension,
                 showSize: settings.showSize,
                 showModifiedDate: settings.showModifiedDate,
+                showAccessDate: settings.showAccessDate,
+                showCreationDate: settings.showCreationDate,
+                showFileType: settings.showFileType,
+                zoom: zoom,
                 availableWidth: proxy.size.width
             ))
         }
-        .frame(height: dense ? 28 : 38)
+        .frame(height: (dense ? 28 : 38) * zoom)
         .accessibilityIdentifier("resultRow")
     }
 
     private func rowContent(dense: Bool, widths: ResolvedResultColumnWidths) -> some View {
         let highlighted = highlightCrossMatches(
             path: item.path, name: item.name, hints: hints,
-            nameFont: .subheadline, nameColor: .primary,
-            pathFont: .subheadline, pathColor: .secondary)
+            nameFont: secondaryFont, nameColor: .primary,
+            pathFont: secondaryFont, pathColor: .secondary)
+        let iconSize = (dense ? 18 : 22) * zoom
 
         return HStack(spacing: 10) {
             HStack(spacing: 8) {
                 fileIcon(for: item)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: dense ? 18 : 22, height: dense ? 18 : 22)
+                    .frame(width: iconSize, height: iconSize)
                 if isActivelyRenaming {
                     RenameTextField(text: $editingName,
                                     onCommit: { commitRename() },
@@ -122,7 +136,7 @@ struct ResultRow: View {
 
             if settings.showExtension {
                 Text(item.fileExtension)
-                    .font(.subheadline)
+                    .font(secondaryFont)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .help(item.fileExtension)
@@ -131,7 +145,7 @@ struct ResultRow: View {
 
             if settings.showSize {
                 Text(item.type == 1 && item.size > 0 ? formatSize(item.size) : "")
-                    .font(.subheadline)
+                    .font(secondaryFont)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .frame(width: widths.size, alignment: .trailing)
@@ -139,15 +153,43 @@ struct ResultRow: View {
 
             if settings.showModifiedDate {
                 Text(formatDate(item.modTime))
-                    .font(.subheadline)
+                    .font(secondaryFont)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .frame(width: widths.modified, alignment: .leading)
             }
+
+            if settings.showAccessDate {
+                Text(accessDateText ?? "—")
+                    .font(secondaryFont)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .frame(width: widths.accessed, alignment: .leading)
+            }
+
+            if settings.showCreationDate {
+                Text(creationDateText ?? "—")
+                    .font(secondaryFont)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .frame(width: widths.created, alignment: .leading)
+            }
+
+            if settings.showFileType {
+                Text(fileTypeDescription)
+                    .font(secondaryFont)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .help(fileTypeDescription)
+                    .frame(width: widths.fileType, alignment: .leading)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, dense ? 2 : 5)
+        .padding(.vertical, (dense ? 2 : 5) * zoom)
         .padding(.horizontal, 6)
+        .task(id: lazyDateTaskID) {
+            loadLazyDatesIfNeeded()
+        }
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(rowBackground)
@@ -237,6 +279,51 @@ struct ResultRow: View {
     private func formatDate(_ modTime: time_t) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(modTime))
         return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func formatDate(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    // Re-run the lazy load when the item changes or when a date column is toggled on.
+    private var lazyDateTaskID: String {
+        "\(item.id)|\(settings.showAccessDate ? 1 : 0)\(settings.showCreationDate ? 1 : 0)"
+    }
+
+    /// Lazily read access/creation times for the current (visible) row only.
+    /// Falls back to "—" on failure; cached in @State so scrolling does not re-do IO.
+    private func loadLazyDatesIfNeeded() {
+        let needAccess = settings.showAccessDate && accessDateText == nil
+        let needCreation = settings.showCreationDate && creationDateText == nil
+        guard needAccess || needCreation else { return }
+
+        let url = URL(fileURLWithPath: item.fullPath)
+        let values = try? url.resourceValues(forKeys: [.contentAccessDateKey, .creationDateKey])
+        if needAccess {
+            accessDateText = values?.contentAccessDate.map(formatDate) ?? "—"
+        }
+        if needCreation {
+            creationDateText = values?.creationDate.map(formatDate) ?? "—"
+        }
+    }
+
+    /// Friendly file-type description. Containers/symlinks/apps use item.type;
+    /// regular files use UTType from the extension, falling back to the uppercased extension.
+    private var fileTypeDescription: String {
+        switch item.type {
+        case 2: return L10n.tr("Folder")
+        case 3: return L10n.tr("Alias")
+        case 5: return L10n.tr("Application")
+        default: break
+        }
+        if item.name.hasSuffix(".app") { return L10n.tr("Application") }
+        let ext = (item.name as NSString).pathExtension
+        if !ext.isEmpty,
+           let utType = UTType(filenameExtension: ext),
+           let description = utType.localizedDescription {
+            return description
+        }
+        return ext.isEmpty ? "—" : ext.uppercased()
     }
 
     private func openFile(_ item: FileItem) {
@@ -354,6 +441,9 @@ struct ResolvedResultColumnWidths {
     let ext: CGFloat
     let size: CGFloat
     let modified: CGFloat
+    let accessed: CGFloat
+    let created: CGFloat
+    let fileType: CGFloat
 }
 
 final class ResultColumnLayout: ObservableObject {
@@ -362,41 +452,67 @@ final class ResultColumnLayout: ObservableObject {
     static let extWidthRange: ClosedRange<CGFloat> = 52...120
     static let sizeWidthRange: ClosedRange<CGFloat> = 72...150
     static let modifiedWidthRange: ClosedRange<CGFloat> = 120...240
+    static let accessedWidthRange: ClosedRange<CGFloat> = 120...240
+    static let createdWidthRange: ClosedRange<CGFloat> = 120...240
+    static let fileTypeWidthRange: ClosedRange<CGFloat> = 100...240
 
     @Published var nameWidth: CGFloat = 260
     @Published var pathWidth: CGFloat = 260
     @Published var extWidth: CGFloat = 68
     @Published var sizeWidth: CGFloat = 92
     @Published var modifiedWidth: CGFloat = 150
+    @Published var accessedWidth: CGFloat = 150
+    @Published var createdWidth: CGFloat = 150
+    @Published var fileTypeWidth: CGFloat = 130
 
     func resolvedWidths(showPath: Bool,
                         showExtension: Bool,
                         showSize: Bool,
                         showModifiedDate: Bool,
+                        showAccessDate: Bool,
+                        showCreationDate: Bool,
+                        showFileType: Bool,
+                        zoom: CGFloat,
                         availableWidth: CGFloat) -> ResolvedResultColumnWidths {
-        let visibleColumns = 1 + (showPath ? 1 : 0) + (showExtension ? 1 : 0) + (showSize ? 1 : 0) + (showModifiedDate ? 1 : 0)
+        let ext = extWidth * zoom
+        let size = sizeWidth * zoom
+        let modified = modifiedWidth * zoom
+        let accessed = accessedWidth * zoom
+        let created = createdWidth * zoom
+        let fileType = fileTypeWidth * zoom
+        let name = nameWidth * zoom
+
+        let visibleColumns = 1 + (showPath ? 1 : 0) + (showExtension ? 1 : 0) + (showSize ? 1 : 0)
+            + (showModifiedDate ? 1 : 0) + (showAccessDate ? 1 : 0) + (showCreationDate ? 1 : 0) + (showFileType ? 1 : 0)
         let interColumnSpace = CGFloat(max(0, visibleColumns - 1)) * 10
         let contentWidth = max(0, availableWidth - 12)
-        let fixedTrailingWidth = (showExtension ? extWidth : 0) + (showSize ? sizeWidth : 0) + (showModifiedDate ? modifiedWidth : 0)
+        let fixedTrailingWidth = (showExtension ? ext : 0) + (showSize ? size : 0) + (showModifiedDate ? modified : 0)
+            + (showAccessDate ? accessed : 0) + (showCreationDate ? created : 0) + (showFileType ? fileType : 0)
 
         if showPath {
-            let remainingPathWidth = contentWidth - interColumnSpace - nameWidth - fixedTrailingWidth
+            let remainingPathWidth = contentWidth - interColumnSpace - name - fixedTrailingWidth
             return ResolvedResultColumnWidths(
-                name: nameWidth,
-                path: max(Self.pathWidthRange.lowerBound, remainingPathWidth),
-                ext: extWidth,
-                size: sizeWidth,
-                modified: modifiedWidth
+                name: name,
+                path: max(Self.pathWidthRange.lowerBound * zoom, remainingPathWidth),
+                ext: ext,
+                size: size,
+                modified: modified,
+                accessed: accessed,
+                created: created,
+                fileType: fileType
             )
         }
 
         let remainingNameWidth = contentWidth - interColumnSpace - fixedTrailingWidth
         return ResolvedResultColumnWidths(
-            name: max(Self.nameWidthRange.lowerBound, max(nameWidth, remainingNameWidth)),
-            path: pathWidth,
-            ext: extWidth,
-            size: sizeWidth,
-            modified: modifiedWidth
+            name: max(Self.nameWidthRange.lowerBound * zoom, max(name, remainingNameWidth)),
+            path: pathWidth * zoom,
+            ext: ext,
+            size: size,
+            modified: modified,
+            accessed: accessed,
+            created: created,
+            fileType: fileType
         )
     }
 }

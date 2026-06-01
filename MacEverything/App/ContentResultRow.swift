@@ -8,18 +8,21 @@ struct ContentResultRow: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var isHovered = false
 
+    private var zoom: CGFloat { CGFloat(settings.viewZoomLevel) }
+
     var body: some View {
         let dense = settings.resultDensity == .compact
+        let iconSize = (dense ? 20 : 24) * zoom
         HStack(spacing: 8) {
             fileIcon(for: item.filePath)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(width: dense ? 20 : 24, height: dense ? 20 : 24)
+                .frame(width: iconSize, height: iconSize)
 
-            VStack(alignment: .leading, spacing: dense ? 1 : 3) {
+            VStack(alignment: .leading, spacing: (dense ? 1 : 3) * zoom) {
                 HStack(spacing: 6) {
                     Text(item.fileName)
-                        .font(.title3)
+                        .font(.system(size: 15 * zoom))
                         .fontWeight(.medium)
                         .foregroundColor(.primary)
                         .lineLimit(1)
@@ -27,7 +30,7 @@ struct ContentResultRow: View {
 
                     if settings.showPath {
                         Text(directoryPath(item.filePath))
-                            .font(.subheadline)
+                            .font(.system(size: 13 * zoom))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -36,14 +39,14 @@ struct ContentResultRow: View {
                 }
 
                 if settings.showContentSnippets {
-                    highlightMatches(in: item.snippet, hints: hints, font: .caption, color: .secondary)
+                    highlightMatches(in: item.snippet, hints: hints, font: .system(size: 11 * zoom), color: .secondary)
                         .lineLimit(dense ? 1 : 2)
                 }
             }
 
             Spacer()
         }
-        .padding(.vertical, dense ? 2 : 5)
+        .padding(.vertical, (dense ? 2 : 5) * zoom)
         .padding(.horizontal, 6)
         .background(
             RoundedRectangle(cornerRadius: 6)

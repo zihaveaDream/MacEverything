@@ -483,12 +483,17 @@ private struct ResultHeaderView: View {
     @EnvironmentObject private var columnLayout: ResultColumnLayout
 
     var body: some View {
+        let zoom = CGFloat(settings.viewZoomLevel)
         GeometryReader { proxy in
             let widths = columnLayout.resolvedWidths(
                 showPath: settings.showPath,
                 showExtension: settings.showExtension,
                 showSize: settings.showSize,
                 showModifiedDate: settings.showModifiedDate,
+                showAccessDate: settings.showAccessDate,
+                showCreationDate: settings.showCreationDate,
+                showFileType: settings.showFileType,
+                zoom: zoom,
                 availableWidth: proxy.size.width
             )
 
@@ -524,10 +529,31 @@ private struct ResultHeaderView: View {
                         .resizableColumn(width: $columnLayout.modifiedWidth,
                                          range: ResultColumnLayout.modifiedWidthRange)
                 }
+
+                if settings.showAccessDate {
+                    columnSeparator
+                    columnLabel(L10n.tr("Accessed Date"), width: widths.accessed)
+                        .resizableColumn(width: $columnLayout.accessedWidth,
+                                         range: ResultColumnLayout.accessedWidthRange)
+                }
+
+                if settings.showCreationDate {
+                    columnSeparator
+                    columnLabel(L10n.tr("Created Date"), width: widths.created)
+                        .resizableColumn(width: $columnLayout.createdWidth,
+                                         range: ResultColumnLayout.createdWidthRange)
+                }
+
+                if settings.showFileType {
+                    columnSeparator
+                    columnLabel(L10n.tr("Kind"), width: widths.fileType)
+                        .resizableColumn(width: $columnLayout.fileTypeWidth,
+                                         range: ResultColumnLayout.fileTypeWidthRange)
+                }
             }
             .padding(.horizontal, 6)
         }
-        .frame(height: 22)
+        .frame(height: 22 * zoom)
         .background(Color(nsColor: .controlBackgroundColor))
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -553,6 +579,7 @@ private struct ResultHeaderView: View {
         width: CGFloat? = nil,
         alignment: Alignment = .leading
     ) -> some View {
+        let zoom = CGFloat(settings.viewZoomLevel)
         Button {
             viewModel.sortBy(field)
         } label: {
@@ -561,19 +588,37 @@ private struct ResultHeaderView: View {
                     .lineLimit(1)
                 if settings.sortField == field {
                     Image(systemName: settings.sortAscending ? "chevron.up" : "chevron.down")
-                        .font(.caption2)
+                        .font(.system(size: 9 * zoom))
                 }
             }
-            .font(.caption)
+            .font(.system(size: 11 * zoom))
             .foregroundColor(.secondary)
             .padding(.horizontal, 5)
             .frame(width: width, alignment: alignment)
             .frame(maxWidth: width == nil ? .infinity : nil, alignment: alignment)
-            .frame(height: 22, alignment: alignment)
+            .frame(height: 22 * zoom, alignment: alignment)
             .background(settings.sortField == field ? Color.accentColor.opacity(0.10) : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func columnLabel(
+        _ title: String,
+        width: CGFloat? = nil,
+        alignment: Alignment = .leading
+    ) -> some View {
+        let zoom = CGFloat(settings.viewZoomLevel)
+        Text(title)
+            .lineLimit(1)
+            .font(.system(size: 11 * zoom))
+            .foregroundColor(.secondary)
+            .padding(.horizontal, 5)
+            .frame(width: width, alignment: alignment)
+            .frame(maxWidth: width == nil ? .infinity : nil, alignment: alignment)
+            .frame(height: 22 * zoom, alignment: alignment)
+            .contentShape(Rectangle())
     }
 }
 

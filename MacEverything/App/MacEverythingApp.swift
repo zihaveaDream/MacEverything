@@ -39,6 +39,27 @@ struct MacEverythingApp: App {
 
             CommandGroup(after: .toolbar) {
                 Toggle(L10n.tr("Hide Dock Icon"), isOn: $appSettings.hideDockIcon)
+
+                Divider()
+
+                Button(L10n.tr("Zoom In")) {
+                    appSettings.viewZoomLevel = min(AppSettings.maxZoom, appSettings.viewZoomLevel + AppSettings.zoomStep)
+                }
+                .keyboardShortcut("=", modifiers: [.command])
+                Button(L10n.tr("Zoom In")) {
+                    appSettings.viewZoomLevel = min(AppSettings.maxZoom, appSettings.viewZoomLevel + AppSettings.zoomStep)
+                }
+                .keyboardShortcut("+", modifiers: [.command])
+
+                Button(L10n.tr("Zoom Out")) {
+                    appSettings.viewZoomLevel = max(AppSettings.minZoom, appSettings.viewZoomLevel - AppSettings.zoomStep)
+                }
+                .keyboardShortcut("-", modifiers: [.command])
+
+                Button(L10n.tr("Reset Zoom")) {
+                    appSettings.viewZoomLevel = 1.0
+                }
+                .keyboardShortcut("0", modifiers: [.command])
             }
 
             CommandGroup(replacing: .help) {

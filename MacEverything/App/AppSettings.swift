@@ -112,8 +112,12 @@ struct AppSettingsSnapshot {
     var showExtension: Bool
     var showSize: Bool
     var showModifiedDate: Bool
+    var showAccessDate: Bool
+    var showCreationDate: Bool
+    var showFileType: Bool
     var showContentSnippets: Bool
     var resultDensity: ResultDensity
+    var viewZoomLevel: Double
     var httpServerEnabled: Bool
     var httpPort: Int
     var hideDockIcon: Bool
@@ -126,6 +130,10 @@ struct AppSettingsSnapshot {
 @MainActor
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
+
+    static let minZoom: Double = 0.7
+    static let maxZoom: Double = 2.0
+    static let zoomStep: Double = 0.1
 
     private enum Key {
         static let indexRoots = "settings.indexRoots"
@@ -159,8 +167,12 @@ final class AppSettings: ObservableObject {
         static let showExtension = "settings.showExtension"
         static let showSize = "settings.showSize"
         static let showModifiedDate = "settings.showModifiedDate"
+        static let showAccessDate = "settings.showAccessDate"
+        static let showCreationDate = "settings.showCreationDate"
+        static let showFileType = "settings.showFileType"
         static let showContentSnippets = "settings.showContentSnippets"
         static let resultDensity = "settings.resultDensity"
+        static let viewZoomLevel = "settings.viewZoomLevel"
         static let httpServerEnabled = "settings.httpServerEnabled"
         static let httpPort = "settings.httpPort"
         static let hideDockIcon = "settings.hideDockIcon"
@@ -221,8 +233,18 @@ final class AppSettings: ObservableObject {
     @Published var showExtension: Bool { didSet { save(showExtension, Key.showExtension) } }
     @Published var showSize: Bool { didSet { save(showSize, Key.showSize) } }
     @Published var showModifiedDate: Bool { didSet { save(showModifiedDate, Key.showModifiedDate) } }
+    @Published var showAccessDate: Bool { didSet { save(showAccessDate, Key.showAccessDate) } }
+    @Published var showCreationDate: Bool { didSet { save(showCreationDate, Key.showCreationDate) } }
+    @Published var showFileType: Bool { didSet { save(showFileType, Key.showFileType) } }
     @Published var showContentSnippets: Bool { didSet { save(showContentSnippets, Key.showContentSnippets) } }
     @Published var resultDensity: ResultDensity { didSet { save(resultDensity.rawValue, Key.resultDensity) } }
+    @Published var viewZoomLevel: Double {
+        didSet {
+            let value = clamped(viewZoomLevel, Self.minZoom, Self.maxZoom)
+            if value != viewZoomLevel { viewZoomLevel = value; return }
+            save(value, Key.viewZoomLevel)
+        }
+    }
     @Published var httpServerEnabled: Bool { didSet { save(httpServerEnabled, Key.httpServerEnabled) } }
     @Published var httpPort: Int {
         didSet {
@@ -275,8 +297,12 @@ final class AppSettings: ObservableObject {
         showExtension = defaults.object(forKey: Key.showExtension) as? Bool ?? true
         showSize = defaults.object(forKey: Key.showSize) as? Bool ?? true
         showModifiedDate = defaults.object(forKey: Key.showModifiedDate) as? Bool ?? false
+        showAccessDate = defaults.object(forKey: Key.showAccessDate) as? Bool ?? false
+        showCreationDate = defaults.object(forKey: Key.showCreationDate) as? Bool ?? false
+        showFileType = defaults.object(forKey: Key.showFileType) as? Bool ?? false
         showContentSnippets = defaults.object(forKey: Key.showContentSnippets) as? Bool ?? true
         resultDensity = ResultDensity(rawValue: defaults.string(forKey: Key.resultDensity) ?? "") ?? .comfortable
+        viewZoomLevel = clamped(defaults.object(forKey: Key.viewZoomLevel) as? Double ?? 1.0, Self.minZoom, Self.maxZoom)
         httpServerEnabled = defaults.object(forKey: Key.httpServerEnabled) as? Bool ?? true
         httpPort = defaults.object(forKey: Key.httpPort) as? Int ?? 19_860
         automaticMaintenanceEnabled = defaults.object(forKey: Key.automaticMaintenanceEnabled) as? Bool ?? true
@@ -322,8 +348,12 @@ final class AppSettings: ObservableObject {
             showExtension: showExtension,
             showSize: showSize,
             showModifiedDate: showModifiedDate,
+            showAccessDate: showAccessDate,
+            showCreationDate: showCreationDate,
+            showFileType: showFileType,
             showContentSnippets: showContentSnippets,
             resultDensity: resultDensity,
+            viewZoomLevel: clamped(viewZoomLevel, Self.minZoom, Self.maxZoom),
             httpServerEnabled: httpServerEnabled,
             httpPort: clamped(httpPort, 1024, 65535),
             hideDockIcon: hideDockIcon,

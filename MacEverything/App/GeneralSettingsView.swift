@@ -419,6 +419,9 @@ struct GeneralSettingsView: View {
             Toggle(L10n.tr("Show extension"), isOn: $settings.showExtension)
             Toggle(L10n.tr("Show size"), isOn: $settings.showSize)
             Toggle(L10n.tr("Show modified date"), isOn: $settings.showModifiedDate)
+            Toggle(L10n.tr("Show accessed date"), isOn: $settings.showAccessDate)
+            Toggle(L10n.tr("Show created date"), isOn: $settings.showCreationDate)
+            Toggle(L10n.tr("Show file type"), isOn: $settings.showFileType)
             Toggle(L10n.tr("Show content snippets"), isOn: $settings.showContentSnippets)
 
             Picker(L10n.tr("Result Density"), selection: $settings.resultDensity) {
@@ -427,6 +430,15 @@ struct GeneralSettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            HStack {
+                Text(L10n.tr("Zoom"))
+                Slider(value: $settings.viewZoomLevel,
+                       in: AppSettings.minZoom...AppSettings.maxZoom,
+                       step: AppSettings.zoomStep)
+                Text(String(format: "%.0f%%", settings.viewZoomLevel * 100))
+                    .frame(width: 56, alignment: .trailing)
+            }
         }
     }
 
