@@ -196,7 +196,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         win.delegate = self
         SearchWindowSupport.configure(win, searchText: "")
         win.center()
-        win.makeKeyAndOrderFront(self)
+        win.makeKeyAndOrderFront(nil)
         auxiliarySearchWindows.append(win)
         activeSearchWindow = win
     }
