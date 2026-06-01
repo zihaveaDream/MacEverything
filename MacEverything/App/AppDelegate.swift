@@ -188,7 +188,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
     @objc func newSearchWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        let hostingController = NSHostingController(rootView: ContentView())
+        let hostingController = NSHostingController(rootView: TabbedSearchView())
         let win = NSWindow(contentViewController: hostingController)
         win.styleMask = NSWindow.StyleMask([.titled, .closable, .miniaturizable, .resizable])
         win.setContentSize(NSSize(width: 800, height: 600))
