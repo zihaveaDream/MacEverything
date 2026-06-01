@@ -149,6 +149,7 @@
 | [132](132-docs-release-preparation.md) | docs | 公开发布前文档审计与修复 | 2026-04-19 |
 | [146](146-release-1.5.md) | docs | MacEverything 1.5 Release Notes | 2026-05-21 |
 | [147](147-release-1.5.40.md) | docs | MacEverything 1.5.40 发布说明（索引数据丢失修复 + 字段/缩放） | 2026-06-01 |
+| [148](148-release-1.5.41.md) | docs | MacEverything 1.5.41 发布说明（横向滚动/列重排/选中信息栏/多标签） | 2026-06-01 |
 
 ## 统计
 

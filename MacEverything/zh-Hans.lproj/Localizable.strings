@@ -351,3 +351,7 @@
 "Names containing whitespace" = "包含空白字符的名称";
 "Names containing non-ASCII characters" = "包含非 ASCII 字符的名称";
 "Filename cannot contain / or null characters" = "文件名不能包含 / 或空字符";
+"%d objects" = "%d 个对象";
+"New Tab" = "新建标签";
+"Close Tab" = "关闭标签";
+"Tab %d" = "标签 %d";

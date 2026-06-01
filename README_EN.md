@@ -117,7 +117,9 @@ Type `infile:keyword` to search file contents — results include highlighted co
 - **Smart highlighting** — matches highlighted in search results, AST-aware: correctly handles glob wildcards, regex, case sensitivity, NOT exclusions, and other complex patterns
 - **Quick filters** — filter the current result set by files, folders, apps, documents, images, code, or archives; if a selected filter makes the current query empty, MacEverything falls back to all results so the search does not look broken
 - **Path filter** — narrow the current result set by a path fragment, useful when a broad query spans many directories
-- **Configurable result columns** — sort by name, extension, path, size, or modified date; extension/path/size/date columns can be shown or hidden, with optional accessed-date, created-date, and file-type columns, and column widths are resizable
+- **Configurable result columns** — sortable name/extension/path/size/modified-date columns plus optional accessed-date, created-date, and file-type columns; column widths are freely resizable (a horizontal scrollbar appears when the total exceeds the window), and columns can be drag-reordered with the layout remembered
+- **Multi-tab search** — open multiple tabs in one window (Cmd+T new, Cmd+W close, Cmd+1…9 switch); each tab queries independently
+- **Selection info bar** — when files are selected, the bottom bar summarizes the currently shown fields: object count ｜ modified/created time ｜ extension ｜ size ｜ kind ｜ path
 - **View zoom** — Cmd +/- to zoom the result view in or out, Cmd 0 to reset; the zoom level is remembered
 - **Drag & drop** — drag files directly from search results to Finder, VS Code, Xcode, or any application
 - **Keyboard and context actions** — Enter can open or rename the selected result; supports arrow-key selection, result-list focus, and context actions for Open / Reveal in Finder / Copy Path

@@ -351,3 +351,7 @@
 "Names containing whitespace" = "Names containing whitespace";
 "Names containing non-ASCII characters" = "Names containing non-ASCII characters";
 "Filename cannot contain / or null characters" = "Filename cannot contain / or null characters";
+"%d objects" = "%d objects";
+"New Tab" = "New Tab";
+"Close Tab" = "Close Tab";
+"Tab %d" = "Tab %d";
