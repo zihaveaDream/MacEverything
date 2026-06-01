@@ -323,6 +323,21 @@ void ServiceEngine::rescanSubtree(const std::string& dir) {
     auto engine = safeEngine();
     if (!engine) return;
 
+    // Defense in depth: a subtree rescan replaces every indexed record under
+    // `dir` with a fresh scan of `dir`. If `dir` is empty, the root "/", or
+    // outside the configured scan roots, that replacement could wipe most of
+    // the index (the scan would be permission-limited). Skip such targets.
+    if (dir.empty() || dir.find_first_not_of('/') == std::string::npos) {
+        LOG_WARN("FSWatcher", "Skipping subtree rescan for unsafe target '" << dir
+                 << "' (empty or filesystem root)");
+        return;
+    }
+    if (!isPathAllowedByConfig(dir, false)) {
+        LOG_WARN("FSWatcher", "Skipping subtree rescan for '" << dir
+                 << "' (outside configured scan roots)");
+        return;
+    }
+
     dispatch_async(mutationQueue_, ^{
         if (shuttingDown_.load(std::memory_order_relaxed)) return;
 

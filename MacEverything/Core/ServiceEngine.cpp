@@ -522,6 +522,32 @@ void ServiceEngine::backgroundSyncEngine(
         dispatch_source_cancel(timer);
 
         auto freshRecords = scanner->takeResults();
+
+        // Data-loss guard: this background sync runs only when a non-empty
+        // cached index was already loaded (lastEventId > 0 && loadedCount > 0).
+        // If the full scan returned nothing (or far fewer records than the live
+        // index, e.g. due to a permission/disk error), replacing the index here
+        // would wipe a large index down to near zero. Keep the existing index.
+        uint32_t existingCount = engine->liveRecordCount();
+        size_t freshCount = freshRecords.size();
+        bool suspiciouslySmall =
+            freshCount == 0 ||
+            (existingCount >= 1000 && freshCount < existingCount / 10);
+        if (existingCount > 0 && suspiciouslySmall) {
+            LOG_ERROR("ServiceEngine", "Background scan returned only " << freshCount
+                      << " records vs " << existingCount
+                      << " currently indexed — keeping existing index (possible permission/disk error)");
+            this->isSyncing_.store(false, std::memory_order_relaxed);
+            if (this->config_.realtimeMonitoring) {
+                this->startMonitoring();
+            }
+            if (this->config_.automaticMaintenanceEnabled) {
+                sharedPersistence->startAutoCompaction(300.0, this->watcher_);
+            }
+            if (this->onIndexChanged) this->onIndexChanged();
+            return;
+        }
+
         engine->loadRecords(std::move(freshRecords));
         uint32_t finalCount = engine->liveRecordCount();
 

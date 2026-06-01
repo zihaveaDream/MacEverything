@@ -45,7 +45,8 @@ uint64_t IndexPersistence::load(const std::string& expectedConfigSignature) {
             auto it = meta.extra.find("config_signature");
             std::string actualSignature = it == meta.extra.end() ? "" : it->second;
             if (!expectedConfigSignature.empty() && actualSignature != expectedConfigSignature) {
-                LOG_WARN("IndexPersistence", "Ignoring v6 index because config changed");
+                LOG_WARN("IndexPersistence", "Config signature changed since last run — "
+                         "discarding stale v6 index (a full rebuild will follow)");
                 engine_->loadRecords({});
                 std::remove(v6Path_.c_str());
                 std::remove(walPath_.c_str());

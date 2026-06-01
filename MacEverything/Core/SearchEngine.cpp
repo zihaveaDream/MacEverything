@@ -670,6 +670,22 @@ uint32_t SearchEngine::removeByPathPrefix(const std::string& pathPrefix) {
 
 uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
                                          std::vector<FileRecord>&& freshRecords) {
+    // ── Guard: a subtree rescan must target a real subtree ──
+    // An empty prefix matches every absolute path, and "/" (or an all-slash
+    // string) is the filesystem root. Either would tombstone the entire index,
+    // so a single permission-limited rescan of "/" could wipe a full index.
+    // Refuse such prefixes outright (P0 data-loss protection).
+    auto isRootOrEmptyPrefix = [](const std::string& p) {
+        if (p.empty()) return true;
+        if (p[0] != '/') return true;          // not an absolute subtree path
+        return p.find_first_not_of('/') == std::string::npos; // "/", "//", ...
+    };
+    if (isRootOrEmptyPrefix(pathPrefix)) {
+        LOG_ERROR("SearchEngine", "batchRescanPrefix refused for unsafe prefix '"
+                  << pathPrefix << "' — would tombstone the entire index; aborting rescan");
+        return 0;
+    }
+
     std::unique_lock lock(mutex_);
 
     // ── Phase 1: Tombstone old records matching prefix ──
