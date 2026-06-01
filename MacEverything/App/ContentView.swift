@@ -366,7 +366,10 @@ struct ContentView: View {
                     )
                     .onChange(of: viewModel.selectedItemID) {
                         if let id = viewModel.selectedItemID {
-                            scrollProxy.scrollTo(id, anchor: .center)
+                            // Scroll only enough to reveal the selection. Using
+                            // anchor:.center would yank every click to the middle
+                            // even when the row is already fully visible.
+                            scrollProxy.scrollTo(id)
                         }
                     }
                 }
