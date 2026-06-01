@@ -489,6 +489,7 @@ enum ResultColumn: String, CaseIterable, Identifiable, Codable {
 
     /// Whether the column is currently shown, given the display toggles.
     /// `name` is always visible.
+    @MainActor
     func isVisible(_ settings: AppSettings) -> Bool {
         switch self {
         case .name: return true
@@ -560,6 +561,7 @@ final class ResultColumnLayout: ObservableObject {
     }
 
     /// Columns in display order that are currently visible.
+    @MainActor
     func visibleColumns(_ settings: AppSettings) -> [ResultColumn] {
         columnOrder.filter { $0.isVisible(settings) }
     }
@@ -572,6 +574,7 @@ final class ResultColumnLayout: ObservableObject {
     /// Total content width = sum of visible column widths + inter-column spacing
     /// + the row's horizontal padding on both sides. Used to size both the
     /// header and the rows so they scroll horizontally in sync.
+    @MainActor
     func totalWidth(_ settings: AppSettings, zoom: CGFloat) -> CGFloat {
         let visible = visibleColumns(settings)
         let columnsWidth = visible.reduce(CGFloat(0)) { $0 + width($1, zoom: zoom) }
