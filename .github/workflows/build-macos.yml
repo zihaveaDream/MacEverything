@@ -3,6 +3,7 @@ name: Build macOS app
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -80,3 +81,41 @@ jobs:
           path: |
             build/x86_64/Release/MacEverything.app
             artifacts/MacEverything-x86_64.dmg
+
+  # CD: only on a pushed v* tag, publish a GitHub Release with both DMGs.
+  # Reuses the artifacts already built and verified by the two build jobs.
+  release:
+    name: Publish release
+    needs: [build-arm64, build-intel]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # required for the token to create a Release
+
+    steps:
+      - name: Download arm64 artifact
+        uses: actions/download-artifact@v7.0.1
+        with:
+          name: MacEverything-macOS-arm64
+          path: dist/arm64
+
+      - name: Download Intel artifact
+        uses: actions/download-artifact@v7.0.1
+        with:
+          name: MacEverything-macOS-x86_64
+          path: dist/x86_64
+
+      - name: Create GitHub Release with DMGs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t dmgs < <(find dist -name '*.dmg')
+          if [[ ${#dmgs[@]} -eq 0 ]]; then
+            echo "::error::No DMG found to attach to the release"
+            exit 1
+          fi
+          echo "Attaching: ${dmgs[*]}"
+          gh release create "${{ github.ref_name }}" "${dmgs[@]}" \
+            --repo "${{ github.repository }}" \
+            --title "MacEverything ${{ github.ref_name }}" \
+            --generate-notes
