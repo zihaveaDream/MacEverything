@@ -528,6 +528,11 @@ private struct ResultHeaderView: View {
                 .fill(Color(nsColor: .separatorColor).opacity(0.6))
                 .frame(height: 1)
         }
+        .contextMenu {
+            ForEach(ResultColumn.allCases.filter { $0 != .name }) { column in
+                Toggle(column.title, isOn: columnVisibilityBinding(column))
+            }
+        }
     }
 
     /// Double-clicking a column's resize handle sizes it to fit its content:
@@ -616,6 +621,19 @@ private struct ResultHeaderView: View {
                 .frame(maxWidth: .infinity, alignment: column.alignment)
                 .frame(height: 22 * zoom, alignment: column.alignment)
                 .contentShape(Rectangle())
+        }
+    }
+
+    private func columnVisibilityBinding(_ column: ResultColumn) -> Binding<Bool> {
+        switch column {
+        case .name:     return .constant(true)
+        case .path:     return Binding { settings.showPath } set: { settings.showPath = $0 }
+        case .ext:      return Binding { settings.showExtension } set: { settings.showExtension = $0 }
+        case .size:     return Binding { settings.showSize } set: { settings.showSize = $0 }
+        case .modified: return Binding { settings.showModifiedDate } set: { settings.showModifiedDate = $0 }
+        case .accessed: return Binding { settings.showAccessDate } set: { settings.showAccessDate = $0 }
+        case .created:  return Binding { settings.showCreationDate } set: { settings.showCreationDate = $0 }
+        case .fileType: return Binding { settings.showFileType } set: { settings.showFileType = $0 }
         }
     }
 }

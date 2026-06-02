@@ -63,6 +63,33 @@ static void runPathSearchTests() {
     res = engine.query("newlib_v2");
     check(res.size() == 1, "After updateByPath: 'newlib_v2' returns 1 match");
 
+    // Multi-word AND query: both terms only in path, not in filename
+    {
+        SearchEngine engine2;
+        std::vector<FileRecord> records2;
+        records2.push_back({"01-report.md", "/data/sovell/audit", 1, 100, 1000});
+        records2.push_back({"02-notes.md", "/data/sovell/audit", 1, 200, 2000});
+        records2.push_back({"readme.txt", "/data/sovell", 1, 300, 3000});
+        records2.push_back({"config.json", "/data/other", 1, 400, 4000});
+        engine2.loadRecords(std::move(records2));
+
+        // "sovell audit" — both words are ONLY in path, not in any filename
+        auto res2 = engine2.query("sovell audit");
+        check(res2.size() == 2, "Multi-word path AND: 'sovell audit' matches 2 files under /data/sovell/audit/");
+
+        // "sovell md" — "sovell" in path, "md" in filename extension
+        res2 = engine2.query("sovell md");
+        check(res2.size() == 2, "Multi-word mixed: 'sovell md' matches 2 .md files under sovell/");
+
+        // "sovell" alone
+        res2 = engine2.query("sovell");
+        check(res2.size() == 3, "Single-word path: 'sovell' matches 3 files under sovell/");
+
+        // "audit" alone
+        res2 = engine2.query("audit");
+        check(res2.size() == 2, "Single-word path: 'audit' matches 2 files under audit/");
+    }
+
     std::cout << "\n";
 }
 

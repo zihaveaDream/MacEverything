@@ -54,33 +54,37 @@ struct SearchOptionBadges: View {
     @ObservedObject var options: SearchOptions
 
     var body: some View {
-        if options.hasActiveOptions {
-            HStack(spacing: 4) {
-                if options.isRegex {
-                    badge(".*", color: .purple) { options.isRegex.toggle() }
-                }
-                if options.isCaseSensitive {
-                    badge("Aa", color: .orange) { options.isCaseSensitive.toggle() }
-                }
-                if options.isWholeWord {
-                    badge("W", color: .blue) { options.isWholeWord.toggle() }
-                }
-                if options.isMatchFilename {
-                    badge("FN", color: .green) { options.isMatchFilename.toggle() }
-                }
-            }
+        HStack(spacing: 4) {
+            badge(".*", color: .purple, isOn: options.isRegex) { options.isRegex.toggle() }
+            badge("Aa", color: .orange, isOn: options.isCaseSensitive) { options.isCaseSensitive.toggle() }
+            badge("W", color: .blue, isOn: options.isWholeWord) { options.isWholeWord.toggle() }
+            badge("FN", color: .green, isOn: options.isMatchFilename) { options.isMatchFilename.toggle() }
         }
     }
 
-    private func badge(_ text: String, color: Color, action: @escaping () -> Void) -> some View {
+    private func badge(_ text: String, color: Color, isOn: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(text)
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundColor(.white)
+                .foregroundColor(isOn ? .white : .secondary)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(color))
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isOn ? color : Color(nsColor: .separatorColor).opacity(0.3))
+                )
         }
         .buttonStyle(.plain)
+        .help(badgeHelp(text))
+    }
+
+    private func badgeHelp(_ text: String) -> String {
+        switch text {
+        case ".*": return L10n.tr("Regex")
+        case "Aa": return L10n.tr("Case Sensitive")
+        case "W":  return L10n.tr("Whole Word")
+        case "FN": return L10n.tr("Match Filename Only")
+        default:   return ""
+        }
     }
 }
