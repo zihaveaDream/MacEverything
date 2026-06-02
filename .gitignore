@@ -33,3 +33,6 @@ CLAUDE.md
 
 # Internal dev docs
 docs/superpowers/
+
+# Local build logs
+error.log
