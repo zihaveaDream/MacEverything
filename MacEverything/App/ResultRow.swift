@@ -62,6 +62,9 @@ struct ResultRow: View {
     let hints: [HighlightHint]
     let isSelected: Bool
     let requestedRename: Bool
+    /// The current multi-selection, computed once per render by the parent and
+    /// passed in. Previously each row recomputed this O(n) filter on every
+    /// selection change, which caused a click stutter.
     let selectedItems: [FileItem]
     let onSelect: (_ extending: Bool, _ toggling: Bool) -> Void
     var onRenameComplete: (() -> Void)?

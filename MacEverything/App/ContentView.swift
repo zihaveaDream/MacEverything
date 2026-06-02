@@ -293,6 +293,9 @@ struct ContentView: View {
                 // scrolling rows and both use the same totalWidth to scroll in sync.
                 ScrollView(.horizontal, showsIndicators: true) {
                     let totalWidth = columnLayout.totalWidth(settings, zoom: CGFloat(settings.viewZoomLevel))
+                    // Compute the multi-selection once per render and pass it to
+                    // every row, instead of each row recomputing this O(n) filter.
+                    let rowSelectedItems = viewModel.selectedItemsInDisplayOrder()
                     VStack(spacing: 0) {
                         if !viewModel.displayItems.isEmpty {
                             ResultHeaderView(viewModel: viewModel, totalWidth: totalWidth)
@@ -308,7 +311,7 @@ struct ContentView: View {
                                             hints: viewModel.highlightHints,
                                             isSelected: viewModel.selectedItemIDs.contains(item.id),
                                             requestedRename: viewModel.renameRequestedItemID == item.id,
-                                            selectedItems: viewModel.selectedItemsInDisplayOrder(),
+                                            selectedItems: rowSelectedItems,
                                             onSelect: { extending, toggling in
                                                 viewModel.select(item, extending: extending, toggling: toggling)
                                                 resultListFocused = true
@@ -600,15 +603,16 @@ private struct SelectionInfoBar: View {
 
     var body: some View {
         let items = viewModel.selectedItemsInDisplayOrder()
+        let summaryText = summary(for: items)
         Group {
             if !items.isEmpty {
                 HStack(spacing: 0) {
-                    Text(summary(for: items))
+                    Text(summaryText)
                         .font(.callout)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(summary(for: items))
+                        .help(summaryText)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 12)
