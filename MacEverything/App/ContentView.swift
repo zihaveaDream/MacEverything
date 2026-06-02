@@ -290,15 +290,20 @@ struct ContentView: View {
 
                 // Header + rows share a horizontal ScrollView so columns can exceed
                 // the window width; the header stays pinned above the vertically
-                // scrolling rows and both use the same totalWidth to scroll in sync.
-                ScrollView(.horizontal, showsIndicators: true) {
+                // scrolling rows and both use contentWidth to scroll in sync.
+                GeometryReader { geo in
                     let totalWidth = columnLayout.totalWidth(settings, zoom: CGFloat(settings.viewZoomLevel))
                     // Compute the multi-selection once per render and pass it to
                     // every row, instead of each row recomputing this O(n) filter.
                     let rowSelectedItems = viewModel.selectedItemsInDisplayOrder()
+                    // Fill the viewport when columns are narrower than the window so
+                    // rows, header, and the vertical scrollbar reach the right edge;
+                    // scroll horizontally only when the columns exceed the width.
+                    let contentWidth = max(totalWidth, geo.size.width)
+                    ScrollView(.horizontal, showsIndicators: true) {
                     VStack(spacing: 0) {
                         if !viewModel.displayItems.isEmpty {
-                            ResultHeaderView(viewModel: viewModel, totalWidth: totalWidth)
+                            ResultHeaderView(viewModel: viewModel, totalWidth: contentWidth)
                                 .environmentObject(columnLayout)
                         }
 
@@ -330,7 +335,7 @@ struct ContentView: View {
                                             }
                                         )
                                             .environmentObject(columnLayout)
-                                            .frame(width: totalWidth, alignment: .leading)
+                                            .frame(width: contentWidth, alignment: .leading)
                                             .padding(.vertical, 2)
                                             .id(item.id)
                                     }
@@ -383,9 +388,9 @@ struct ContentView: View {
                             }
                         }
                     }
-                    .frame(width: totalWidth, alignment: .leading)
+                    .frame(width: contentWidth, alignment: .leading)
                 }
-                .frame(maxHeight: .infinity)
+                }
                 .padding(.horizontal, 8)
 
                 SelectionInfoBar(viewModel: viewModel)
