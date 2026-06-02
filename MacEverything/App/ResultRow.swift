@@ -505,6 +505,30 @@ enum ResultColumn: String, CaseIterable, Identifiable, Codable {
         case .fileType: return settings.showFileType
         }
     }
+
+    /// Plain text used to measure auto-fit column width. Access/creation dates
+    /// are lazy-loaded per row, so they reuse the modified timestamp as a width
+    /// proxy (all dates render at a similar width) to avoid stat()ing files.
+    func autoFitText(for item: FileItem) -> String {
+        switch self {
+        case .name: return item.name
+        case .path: return item.path
+        case .ext: return item.fileExtension
+        case .size:
+            return (item.type == 1 && item.size > 0)
+                ? ByteCountFormatter.string(fromByteCount: Int64(clamping: item.size), countStyle: .file)
+                : ""
+        case .modified, .accessed, .created:
+            return Date(timeIntervalSince1970: TimeInterval(item.modTime))
+                .formatted(date: .abbreviated, time: .shortened)
+        case .fileType:
+            if let type = UTType(filenameExtension: item.fileExtension),
+               let desc = type.localizedDescription {
+                return desc
+            }
+            return item.fileExtension.uppercased()
+        }
+    }
 }
 
 final class ResultColumnLayout: ObservableObject {

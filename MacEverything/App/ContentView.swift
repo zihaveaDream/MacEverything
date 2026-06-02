@@ -516,7 +516,8 @@ private struct ResultHeaderView: View {
                 headerCell(for: column, zoom: zoom)
                     .frame(width: columnLayout.width(column, zoom: zoom), alignment: column.alignment)
                     .resizableColumn(width: columnLayout.widthBinding(column),
-                                     range: column.widthRange)
+                                     range: column.widthRange,
+                                     onAutoFit: { autoFitColumn(column) })
             }
         }
         .padding(.horizontal, ResultColumnLayout.rowHorizontalPadding)
@@ -527,6 +528,26 @@ private struct ResultHeaderView: View {
                 .fill(Color(nsColor: .separatorColor).opacity(0.6))
                 .frame(height: 1)
         }
+    }
+
+    /// Double-clicking a column's resize handle sizes it to fit its content:
+    /// measure the header title and each (capped) row's cell text, then clamp to
+    /// the column's allowed width range.
+    private func autoFitColumn(_ column: ResultColumn) {
+        let zoom = CGFloat(settings.viewZoomLevel)
+        let cellFont = NSFont.systemFont(ofSize: 13 * zoom)
+        let titleFont = NSFont.systemFont(ofSize: 11 * zoom)
+        // Leave room for the sort chevron on sortable columns.
+        var maxWidth = (column.title as NSString)
+            .size(withAttributes: [.font: titleFont]).width + (column.sortField != nil ? 22 : 8)
+        for item in viewModel.displayItems.prefix(2000) {
+            let text = column.autoFitText(for: item)
+            if text.isEmpty { continue }
+            let w = (text as NSString).size(withAttributes: [.font: cellFont]).width
+            if w > maxWidth { maxWidth = w }
+        }
+        let target = maxWidth + 16  // cell horizontal padding allowance
+        columnLayout.widths[column] = min(max(target, column.widthRange.lowerBound), column.widthRange.upperBound)
     }
 
     @ViewBuilder
@@ -773,6 +794,7 @@ private struct QuickFilterBar: View {
 private struct ColumnResizeHandle: ViewModifier {
     @Binding var width: CGFloat
     let range: ClosedRange<CGFloat>
+    var onAutoFit: (() -> Void)? = nil
     @State private var dragStartWidth: CGFloat?
     @State private var isCursorPushed = false
 
@@ -782,8 +804,13 @@ private struct ColumnResizeHandle: ViewModifier {
                 .fill(Color.clear)
                 .frame(width: 8)
                 .contentShape(Rectangle())
+                // Measure the drag in the global (fixed) coordinate space. With
+                // the default local space the handle itself shifts as the column
+                // resizes, which fed back into the translation and made the other
+                // columns jitter while dragging. The small minimum distance also
+                // lets a double-click pass through to auto-fit.
                 .gesture(
-                    DragGesture(minimumDistance: 0)
+                    DragGesture(minimumDistance: 3, coordinateSpace: .global)
                         .onChanged { value in
                             let start = dragStartWidth ?? width
                             dragStartWidth = start
@@ -793,6 +820,7 @@ private struct ColumnResizeHandle: ViewModifier {
                             dragStartWidth = nil
                         }
                 )
+                .onTapGesture(count: 2) { onAutoFit?() }
                 .onHover { hovering in
                     if hovering, !isCursorPushed {
                         NSCursor.resizeLeftRight.push()
@@ -807,7 +835,7 @@ private struct ColumnResizeHandle: ViewModifier {
 }
 
 private extension View {
-    func resizableColumn(width: Binding<CGFloat>, range: ClosedRange<CGFloat>) -> some View {
-        modifier(ColumnResizeHandle(width: width, range: range))
+    func resizableColumn(width: Binding<CGFloat>, range: ClosedRange<CGFloat>, onAutoFit: (() -> Void)? = nil) -> some View {
+        modifier(ColumnResizeHandle(width: width, range: range, onAutoFit: onAutoFit))
     }
 }
