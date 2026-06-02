@@ -150,6 +150,7 @@
 | [146](146-release-1.5.md) | docs | MacEverything 1.5 Release Notes | 2026-05-21 |
 | [147](147-release-1.5.40.md) | docs | MacEverything 1.5.40 发布说明（索引数据丢失修复 + 字段/缩放） | 2026-06-01 |
 | [148](148-release-1.5.41.md) | docs | MacEverything 1.5.41 发布说明（横向滚动/列重排/选中信息栏/多标签） | 2026-06-01 |
+| [149](149-release-1.5.42.md) | docs | MacEverything 1.5.42 发布说明（卡顿/输入法/留白/列自适应修复 + CD 自动发布） | 2026-06-02 |
 
 ## 统计
 
