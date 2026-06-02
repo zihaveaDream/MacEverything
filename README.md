@@ -16,7 +16,7 @@
 <p align="center">
   <a href="#安装"><img src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple" alt="macOS 14+" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
-  <a href="#测试体系"><img src="https://img.shields.io/badge/tests-80%20modules-brightgreen" alt="80 test modules" /></a>
+  <a href="#测试体系"><img src="https://img.shields.io/badge/tests-85%20modules-brightgreen" alt="85 test modules" /></a>
   <a href="#ai-工具集成-mcp"><img src="https://img.shields.io/badge/MCP-compatible-blueviolet" alt="MCP Compatible" /></a>
 </p>
 
@@ -50,6 +50,7 @@
 - **搜索栏语法高亮** — 实时彩色标注：过滤器名紫色、参数蓝色、引号字符串橙色、运算符红色
 - **搜索选项徽章** — 搜索栏旁的彩色徽章，一键切换 Regex / Case Sensitive / Whole Word / Match Filename
 - **中英文界面** — 应用界面、菜单、设置窗口和搜索语法帮助支持简体中文与英文，跟随 macOS 首选语言自动切换
+- **输入法友好** — 中文等输入法组字时，回车确认拼音字母上屏（不会被搜索拦截），与系统编辑器行为一致
 
 ### [Everything](https://www.voidtools.com/) 风格查询语法
 
@@ -70,6 +71,7 @@
 | `type:folder node_modules` | 仅搜索目录 |
 | `~/Documents/*.pdf` | Tilde 展开 + glob |
 | `infile:TODO ext:cpp` | C++ 文件中搜索 "TODO" |
+| `invoice !draft` | 包含 "invoice" 但排除 "draft"（`!` 为 NOT） |
 
 #### 文件名与路径片段匹配
 
@@ -165,7 +167,7 @@ HTTP 服务仅绑定本机回环地址，支持并发连接；启动时会对短
 
 #### 下载 DMG（推荐）
 
-1. 从 [Releases](../../releases) 下载 `MacEverything.dmg`（由 GitHub Actions 构建）
+1. 从 [Releases](../../releases) 下载对应芯片的 DMG —— Apple Silicon 选 `MacEverything-arm64.dmg`，Intel 选 `MacEverything-x86_64.dmg`（由 GitHub Actions 自动构建并发布）
 2. 将 `MacEverything.app` 拖入「应用程序」文件夹
 3. 启动后按提示授予 **完全磁盘访问权限**
 4. 等待初始扫描完成（约 14 秒）
@@ -180,7 +182,7 @@ brew install re2
 ```
 
 ```bash
-git clone https://github.com/user/MacEverything.git && cd MacEverything
+git clone https://github.com/zihaveaDream/MacEverything.git && cd MacEverything
 
 xcodebuild -project MacEverything.xcodeproj -scheme MacEverything \
   -configuration Release build SYMROOT=build
@@ -191,6 +193,8 @@ hdiutil create -volname MacEverything \
 ```
 
 Release 构建和 GitHub Actions 发布包会自动把 Homebrew 的 `libre2` 及其依赖嵌入 `.app/Contents/Frameworks`，避免发布包在未安装 Homebrew/RE2 的 Mac 上启动失败。发布脚本会分别构建 arm64 与 Intel DMG，并验证主应用、MCP 可执行文件和嵌入 dylib 的架构与依赖路径。
+
+**自动发布（CI/CD）：** 推送 `v*` 版本标签（如 `git push origin v1.5.42`）会触发 GitHub Actions：在两种架构上构建并运行 `make test-fast`，全部通过后自动创建带 arm64 / Intel DMG 的 GitHub Release，无需手动打包上传。
 
 #### CLI 守护进程
 
@@ -299,7 +303,7 @@ make daemon
 
 ### 测试体系
 
-79 个测试模块覆盖完整技术栈，支持 AddressSanitizer 和 ThreadSanitizer：
+85 个测试模块覆盖完整技术栈，支持 AddressSanitizer 和 ThreadSanitizer：
 
 ```bash
 make test          # 快速单元测试 + 桥接层 lint
@@ -343,7 +347,7 @@ MacEverything/
 ├── CLI/                   # 命令行工具
 │   ├── daemon_main        # 无头守护进程
 │   └── mcp_main           # MCP 服务器（stdio JSON-RPC）
-└── tests/                 # 79 个测试模块
+└── tests/                 # 85 个测试模块
 ```
 
 ## 参与贡献

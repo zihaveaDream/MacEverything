@@ -16,7 +16,7 @@
 <p align="center">
   <a href="#installation"><img src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple" alt="macOS 14+" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
-  <a href="#testing"><img src="https://img.shields.io/badge/tests-80%20modules-brightgreen" alt="80 test modules" /></a>
+  <a href="#testing"><img src="https://img.shields.io/badge/tests-85%20modules-brightgreen" alt="85 test modules" /></a>
   <a href="#ai-tool-integration-mcp"><img src="https://img.shields.io/badge/MCP-compatible-blueviolet" alt="MCP Compatible" /></a>
 </p>
 
@@ -50,6 +50,7 @@ Press **`Option+Space`** to summon the search window anytime (hotkey is customiz
 - **Search bar syntax highlighting** — real-time color coding: filter names in purple, arguments in blue, quoted strings in orange, operators in red
 - **Search option badges** — colorful badges next to the search bar for one-click toggling of Regex / Case Sensitive / Whole Word / Match Filename
 - **Chinese and English UI** — the app UI, menus, settings windows, and search syntax help support Simplified Chinese and English, automatically following the preferred macOS language
+- **IME-friendly** — while composing with an input method (e.g. Pinyin), pressing Return commits the typed letters instead of being intercepted by search, matching native editor behavior
 
 ### [Everything](https://www.voidtools.com/)-Style Query Syntax
 
@@ -70,6 +71,7 @@ Full AST parser supporting 15+ filters, boolean operators, glob wildcards, and r
 | `type:folder node_modules` | Search directories only |
 | `~/Documents/*.pdf` | Tilde expansion + glob |
 | `infile:TODO ext:cpp` | Search "TODO" inside C++ files |
+| `invoice !draft` | Contains "invoice" but excludes "draft" (`!` is NOT) |
 
 #### Filename and Path Fragment Matching
 
@@ -165,7 +167,7 @@ The HTTP server binds to loopback only, supports concurrent connections, retries
 
 #### Download DMG (Recommended)
 
-1. Download `MacEverything.dmg` from [Releases](../../releases) (built by GitHub Actions)
+1. Download the DMG for your chip from [Releases](../../releases) — `MacEverything-arm64.dmg` for Apple Silicon, `MacEverything-x86_64.dmg` for Intel (built and published automatically by GitHub Actions)
 2. Drag `MacEverything.app` to Applications
 3. Launch and grant **Full Disk Access** when prompted
 4. Wait for initial scan (~14 seconds)
@@ -180,7 +182,7 @@ brew install re2
 ```
 
 ```bash
-git clone https://github.com/user/MacEverything.git && cd MacEverything
+git clone https://github.com/zihaveaDream/MacEverything.git && cd MacEverything
 
 xcodebuild -project MacEverything.xcodeproj -scheme MacEverything \
   -configuration Release build SYMROOT=build
@@ -191,6 +193,8 @@ hdiutil create -volname MacEverything \
 ```
 
 Release builds and GitHub Actions artifacts automatically embed Homebrew's `libre2` and its dependencies into `.app/Contents/Frameworks` so the distributed app can launch on Macs without Homebrew/RE2 installed. Release scripts build separate arm64 and Intel DMGs and verify the app binary, MCP binary, embedded dylibs, architectures, and dependency paths.
+
+**Automated releases (CI/CD):** Pushing a `v*` tag (e.g. `git push origin v1.5.42`) triggers GitHub Actions to build and run `make test-fast` on both architectures, then automatically create a GitHub Release with the arm64 / Intel DMGs attached — no manual packaging or upload.
 
 #### CLI Daemon
 
@@ -299,7 +303,7 @@ Test environment: macOS Darwin 24.3.0, **5.4 million indexed files**, 48 query t
 
 ### Testing
 
-79 test modules covering the full stack, with AddressSanitizer and ThreadSanitizer support:
+85 test modules covering the full stack, with AddressSanitizer and ThreadSanitizer support:
 
 ```bash
 make test          # Fast unit tests + bridge lint
@@ -343,7 +347,7 @@ MacEverything/
 ├── CLI/                   # Command-line tools
 │   ├── daemon_main        # Headless daemon
 │   └── mcp_main           # MCP server (stdio JSON-RPC)
-└── tests/                 # 79 test modules
+└── tests/                 # 85 test modules
 ```
 
 ## Contributing
