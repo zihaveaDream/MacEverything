@@ -363,6 +363,15 @@ class HighlightedNSTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        // While an IME is composing (e.g. Pinyin showing 你好 candidates), let the
+        // input system handle the key. Pressing Return then commits the
+        // composition — for Pinyin with no highlighted candidate that means the
+        // raw latin letters (e.g. "nihao") — instead of triggering our submit or
+        // other shortcuts. Matches the behavior of Sublime/other editors.
+        if hasMarkedText() {
+            super.keyDown(with: event)
+            return
+        }
         // F2 key - rename
         if event.keyCode == 120 {
             onF2?()
