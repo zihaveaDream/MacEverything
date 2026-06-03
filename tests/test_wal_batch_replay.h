@@ -29,7 +29,7 @@ static void runWalBatchReplayTests() {
         std::vector<FileRecord> base;
         for (int i = 0; i < 50; i++) {
             base.push_back({"base" + std::to_string(i) + ".txt", "/data", 1, 100,
-                            time(nullptr), static_cast<uint64_t>(i + 1), 1});
+                            time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1});
         }
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
@@ -59,7 +59,7 @@ static void runWalBatchReplayTests() {
         std::vector<FileRecord> base;
         for (int i = 0; i < 50; i++) {
             base.push_back({"file" + std::to_string(i) + ".txt", "/rem", 1, 100,
-                            time(nullptr), static_cast<uint64_t>(i + 1), 1});
+                            time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1});
         }
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
@@ -95,7 +95,7 @@ static void runWalBatchReplayTests() {
         std::vector<FileRecord> base;
         for (int i = 0; i < 20; i++) {
             base.push_back({"doc" + std::to_string(i) + ".txt", "/upd", 1, 100,
-                            time(nullptr), static_cast<uint64_t>(i + 1), 1});
+                            time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1});
         }
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
@@ -132,7 +132,7 @@ static void runWalBatchReplayTests() {
         std::vector<FileRecord> base;
         for (int i = 0; i < 100; i++) {
             base.push_back({"mix" + std::to_string(i) + ".txt", "/mix", 1, 100,
-                            time(nullptr), static_cast<uint64_t>(i + 1), 1});
+                            time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1});
         }
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
@@ -270,7 +270,7 @@ static void runWalBatchReplayTests() {
         std::vector<FileRecord> base;
         for (int i = 0; i < 5000; i++) {
             base.push_back({"perf" + std::to_string(i) + ".txt", "/perf", 1, 100,
-                            time(nullptr), static_cast<uint64_t>(i + 1), 1});
+                            time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1});
         }
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
@@ -317,7 +317,7 @@ static void runWalBatchReplayTests() {
         std::vector<FileRecord> base;
         for (int i = 0; i < 30; i++) {
             base.push_back({"eq" + std::to_string(i) + ".txt", "/eq", 1, 100,
-                            time(nullptr), static_cast<uint64_t>(i + 1), 1});
+                            time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1});
         }
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
