@@ -2,6 +2,22 @@ import SwiftUI
 import Quartz
 import UniformTypeIdentifiers
 
+// MARK: - Embedded Preview Panel
+
+private struct EmbeddedPreviewPanel: NSViewRepresentable {
+    let url: URL?
+
+    func makeNSView(context: Context) -> QLPreviewView {
+        let view = QLPreviewView(frame: .zero, style: .normal)!
+        view.autostarts = true
+        return view
+    }
+
+    func updateNSView(_ nsView: QLPreviewView, context: Context) {
+        nsView.previewItem = url.map { $0 as NSURL }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var viewModel = SearchViewModel()
     @StateObject private var columnLayout = ResultColumnLayout()
@@ -11,10 +27,12 @@ struct ContentView: View {
     @State private var scrollViewID = 0
     @State private var hostWindow: NSWindow?
     @FocusState private var isSearchFieldFocused: Bool
+    @Environment(\.tabID) private var tabID
     @State private var resultListFocused = false
     @State private var showPathFilter = false
 
     var body: some View {
+        HStack(spacing: 0) {
         VStack(spacing: 0) {
             WindowReader { window in
                 hostWindow = window
@@ -29,7 +47,7 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 26, weight: .medium))
-                    .foregroundColor(.blue)
+                    .foregroundColor(.orange)
                 HighlightedSearchField(
                     text: $viewModel.searchText,
                     placeholder: settings.contentIndexingEnabled
@@ -66,6 +84,7 @@ struct ContentView: View {
                 .onChange(of: viewModel.searchText) {
                     viewModel.onSearchTextChanged()
                     updateSearchWindowTitle()
+                    updateTabTitle()
                 }
                 SearchOptionBadges(options: searchOptions)
                 Button {
@@ -98,7 +117,7 @@ struct ContentView: View {
             .cornerRadius(10)
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.blue, lineWidth: 2)
+                    .stroke(Color.orange, lineWidth: 2)
             )
             .padding(.horizontal, 8)
             .padding(.top, 8)
@@ -410,6 +429,13 @@ struct ContentView: View {
                 }
             }
         }
+
+        if settings.showPreviewPanel {
+            Divider()
+            EmbeddedPreviewPanel(url: previewURL)
+                .frame(minWidth: 200, idealWidth: 300, maxWidth: 500)
+        }
+        }
         .frame(minWidth: 600, minHeight: 400)
         .onAppear {
             updateSearchWindowTitle()
@@ -437,6 +463,28 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in
             scrollViewID += 1
         }
+        .onReceive(NotificationCenter.default.publisher(for: .copySelectedPath)) { _ in
+            guard hostWindow?.isKeyWindow == true else { return }
+            let paths = viewModel.selectedItemsInDisplayOrder().map(\.fullPath)
+            guard !paths.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+        }
+    }
+
+    private var previewURL: URL? {
+        guard let id = viewModel.selectedItemID,
+              let item = viewModel.displayItems.first(where: { $0.id == id }) else { return nil }
+        return URL(fileURLWithPath: item.fullPath)
+    }
+
+    private func updateTabTitle() {
+        guard let tabID else { return }
+        NotificationCenter.default.post(
+            name: .tabSearchTextChanged,
+            object: nil,
+            userInfo: ["tabID": tabID, "searchText": viewModel.searchText]
+        )
     }
 
     private func updateSearchWindowTitle() {

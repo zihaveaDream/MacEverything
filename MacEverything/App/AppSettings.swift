@@ -181,6 +181,7 @@ final class AppSettings: ObservableObject {
         static let enablePinyinInitials = "settings.enablePinyinInitials"
         static let enablePathSearchAcceleration = "settings.enablePathSearchAcceleration"
         static let enterKeyAction = "settings.enterKeyAction"
+        static let showPreviewPanel = "settings.showPreviewPanel"
         static let settingsSchemaVersion = "settings.schemaVersion"
     }
 
@@ -258,6 +259,7 @@ final class AppSettings: ObservableObject {
     @Published var enablePathSearchAcceleration: Bool { didSet { save(enablePathSearchAcceleration, Key.enablePathSearchAcceleration) } }
     @Published var enterKeyAction: EnterKeyAction { didSet { save(enterKeyAction.rawValue, Key.enterKeyAction) } }
     @Published var hideDockIcon: Bool { didSet { save(hideDockIcon, Key.hideDockIcon) } }
+    @Published var showPreviewPanel: Bool { didSet { save(showPreviewPanel, Key.showPreviewPanel) } }
 
     private let defaults = UserDefaults.standard
 
@@ -311,6 +313,7 @@ final class AppSettings: ObservableObject {
         enablePathSearchAcceleration = defaults.object(forKey: Key.enablePathSearchAcceleration) as? Bool ?? !oldLowMemoryMode
         enterKeyAction = EnterKeyAction(rawValue: defaults.string(forKey: Key.enterKeyAction) ?? "") ?? .openFile
         hideDockIcon = defaults.object(forKey: Key.hideDockIcon) as? Bool ?? false
+        showPreviewPanel = defaults.object(forKey: Key.showPreviewPanel) as? Bool ?? false
 
         migrateSettingsIfNeeded()
     }

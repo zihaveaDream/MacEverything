@@ -27,31 +27,37 @@ struct MacEverythingApp: App {
 
                 Divider()
 
-                // Tab management. Key handling lives in TabbedSearchView's
-                // local key monitor (single source of truth, scoped to its own
-                // window); these menu items are discoverability-only and route
-                // to the key window via NotificationCenter, so they intentionally
-                // carry no keyboardShortcut to avoid racing with the monitor.
                 Button(L10n.tr("New Tab")) {
                     NotificationCenter.default.post(name: .newSearchTab, object: nil)
                 }
+                .keyboardShortcut("t", modifiers: [.command])
                 Button(L10n.tr("Close Tab")) {
                     NotificationCenter.default.post(name: .closeSearchTab, object: nil)
                 }
+                .keyboardShortcut("w", modifiers: [.command])
 
                 Divider()
 
                 Toggle(L10n.tr("Regex"), isOn: $searchOptions.isRegex)
                     .keyboardShortcut("r", modifiers: [.command])
                 Toggle(L10n.tr("Case Sensitive"), isOn: $searchOptions.isCaseSensitive)
-                    .keyboardShortcut("c", modifiers: [.command, .shift])
+                    .keyboardShortcut("i", modifiers: [.command])
                 Toggle(L10n.tr("Whole Word"), isOn: $searchOptions.isWholeWord)
-                    .keyboardShortcut("w", modifiers: [.command, .shift])
+                    .keyboardShortcut("b", modifiers: [.command])
                 Toggle(L10n.tr("Match Filename"), isOn: $searchOptions.isMatchFilename)
-                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .keyboardShortcut("u", modifiers: [.command])
+
+                Divider()
+
+                Button(L10n.tr("Copy Path")) {
+                    NotificationCenter.default.post(name: .copySelectedPath, object: nil)
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
             }
 
             CommandGroup(after: .toolbar) {
+                Toggle(L10n.tr("Preview Panel"), isOn: $appSettings.showPreviewPanel)
+                    .keyboardShortcut("p", modifiers: [.option])
                 Toggle(L10n.tr("Hide Dock Icon"), isOn: $appSettings.hideDockIcon)
 
                 Divider()
@@ -124,6 +130,21 @@ extension Notification.Name {
     static let searchServiceDidRefresh = Notification.Name("searchServiceDidRefresh")
     static let newSearchTab = Notification.Name("newSearchTab")
     static let closeSearchTab = Notification.Name("closeSearchTab")
+    static let tabSearchTextChanged = Notification.Name("tabSearchTextChanged")
+    static let copySelectedPath = Notification.Name("copySelectedPath")
+}
+
+// MARK: - Tab environment
+
+private struct TabIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    var tabID: UUID? {
+        get { self[TabIDKey.self] }
+        set { self[TabIDKey.self] = newValue }
+    }
 }
 
 // MARK: - In-window tabs
@@ -144,9 +165,8 @@ struct TabItem: Identifiable, Equatable {
 /// in memory at once; this is the expected and accepted tradeoff. The shared
 /// index lives in `SearchServiceModel.shared`, so multiple viewModels are safe.
 struct TabbedSearchView: View {
-    @State private var tabs: [TabItem] = [TabItem(title: L10n.tr("Tab %d", 1))]
+    @State private var tabs: [TabItem] = [TabItem(title: L10n.tr("New Tab"))]
     @State private var selectedTabID: UUID?
-    @State private var nextTabNumber = 2
     @State private var hostWindow: NSWindow?
 
     var body: some View {
@@ -168,6 +188,8 @@ struct TabbedSearchView: View {
                 selectedTabID: selectedTabID,
                 onSelect: { selectedTabID = $0 },
                 onClose: closeTab(id:),
+                onCloseOthers: closeOtherTabs(keeping:),
+                onCloseToRight: closeTabsToRight(of:),
                 onAdd: addTab
             )
 
@@ -179,6 +201,7 @@ struct TabbedSearchView: View {
             ZStack {
                 ForEach(tabs) { tab in
                     ContentView()
+                        .environment(\.tabID, tab.id)
                         .id(tab.id)
                         .opacity(tab.id == selectedTabID ? 1 : 0)
                         .allowsHitTesting(tab.id == selectedTabID)
@@ -205,6 +228,16 @@ struct TabbedSearchView: View {
                 closeSelectedTab()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .tabSearchTextChanged)) { notification in
+            guard let userInfo = notification.userInfo,
+                  let tabID = userInfo["tabID"] as? UUID,
+                  let searchText = userInfo["searchText"] as? String else { return }
+            guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+            let newTitle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            tabs[index].title = newTitle.isEmpty
+                ? L10n.tr("New Tab")
+                : (newTitle.count > 24 ? String(newTitle.prefix(24)) + "..." : newTitle)
+        }
     }
 
     private var isKeyWindow: Bool {
@@ -213,8 +246,7 @@ struct TabbedSearchView: View {
     }
 
     private func addTab() {
-        let tab = TabItem(title: L10n.tr("Tab %d", nextTabNumber))
-        nextTabNumber += 1
+        let tab = TabItem(title: L10n.tr("New Tab"))
         tabs.append(tab)
         selectedTabID = tab.id
     }
@@ -237,6 +269,19 @@ struct TabbedSearchView: View {
         if wasSelected {
             let newIndex = min(index, tabs.count - 1)
             selectedTabID = tabs[newIndex].id
+        }
+    }
+
+    private func closeOtherTabs(keeping id: UUID) {
+        tabs.removeAll { $0.id != id }
+        selectedTabID = id
+    }
+
+    private func closeTabsToRight(of id: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabs.removeSubrange((index + 1)...)
+        if let selected = selectedTabID, !tabs.contains(where: { $0.id == selected }) {
+            selectedTabID = id
         }
     }
 
@@ -263,11 +308,14 @@ private struct TabBarView: View {
     let selectedTabID: UUID?
     let onSelect: (UUID) -> Void
     let onClose: (UUID) -> Void
+    let onCloseOthers: (UUID) -> Void
+    let onCloseToRight: (UUID) -> Void
     let onAdd: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(tabs) { tab in
+                let tabIndex = tabs.firstIndex(where: { $0.id == tab.id }) ?? 0
                 TabBarItem(
                     title: tab.title,
                     isSelected: tab.id == selectedTabID,
@@ -275,6 +323,15 @@ private struct TabBarView: View {
                     onSelect: { onSelect(tab.id) },
                     onClose: { onClose(tab.id) }
                 )
+                .contextMenu {
+                    Button(L10n.tr("Close Tab")) { onClose(tab.id) }
+                    Button(L10n.tr("Close Other Tabs")) { onCloseOthers(tab.id) }
+                        .disabled(tabs.count <= 1)
+                    Button(L10n.tr("Close Tabs to the Right")) { onCloseToRight(tab.id) }
+                        .disabled(tabIndex >= tabs.count - 1)
+                    Divider()
+                    Button(L10n.tr("New Tab")) { onAdd() }
+                }
                 Rectangle()
                     .fill(Color(nsColor: .separatorColor).opacity(0.5))
                     .frame(width: 1, height: 18)
@@ -458,12 +515,11 @@ private struct TabKeyMonitor: NSViewRepresentable {
                 onNewTab()
                 return nil
             case "w":
-                // Close the current tab; when it is the last tab, let the
-                // standard system Close (Cmd+W) run by passing the event on.
                 if isSingleTab() {
-                    return event
+                    window.performClose(nil)
+                } else {
+                    onCloseCurrentTab()
                 }
-                onCloseCurrentTab()
                 return nil
             case "1", "2", "3", "4", "5", "6", "7", "8", "9":
                 if let n = Int(chars) {
