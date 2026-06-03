@@ -344,6 +344,7 @@ private struct TabBarView: View {
                         Rectangle().fill(Color.accentColor).frame(width: 2)
                     }
                 }
+                .contentShape(.dragPreview, Rectangle())
                 .draggable(tab.id.uuidString) {
                     Text(tab.title)
                         .font(.system(size: 11))
@@ -430,7 +431,7 @@ private struct TabBarItem: View {
         .frame(minWidth: 90, maxWidth: 180)
         .background(isSelected ? Color(nsColor: .windowBackgroundColor) : Color.clear)
         .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
+        .simultaneousGesture(TapGesture().onEnded { onSelect() })
         .onHover { isHovering = $0 }
     }
 }
