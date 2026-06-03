@@ -115,13 +115,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         let image = NSImage(size: size, flipped: false) { _ in
             NSColor.black.setStroke()
 
-            let lens = NSBezierPath(ovalIn: NSRect(x: 2.0, y: 5.5, width: 11.0, height: 11.0))
+            let lens = NSBezierPath(ovalIn: NSRect(x: 5.0, y: 5.5, width: 11.0, height: 11.0))
             lens.lineWidth = 2.0
             lens.stroke()
 
             let handle = NSBezierPath()
-            handle.move(to: NSPoint(x: 11.8, y: 6.2))
-            handle.line(to: NSPoint(x: 16.0, y: 2.0))
+            handle.move(to: NSPoint(x: 6.2, y: 6.2))
+            handle.line(to: NSPoint(x: 2.0, y: 2.0))
             handle.lineWidth = 2.2
             handle.lineCapStyle = .round
             handle.stroke()

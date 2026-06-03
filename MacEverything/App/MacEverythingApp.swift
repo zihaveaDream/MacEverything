@@ -233,11 +233,7 @@ struct TabbedSearchView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .closeSearchTab)) { _ in
             guard isKeyWindow else { return }
-            if tabs.count <= 1 {
-                hostWindow?.performClose(nil)
-            } else {
-                closeSelectedTab()
-            }
+            closeSelectedTab()
         }
         .onReceive(NotificationCenter.default.publisher(for: .tabSearchTextChanged)) { notification in
             guard let userInfo = notification.userInfo,
@@ -269,10 +265,10 @@ struct TabbedSearchView: View {
 
     private func closeTab(id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        // When the very last tab is closed, fall back to closing the window so
-        // the behavior matches a standard browser/Finder.
-        guard tabs.count > 1 else {
-            hostWindow?.performClose(nil)
+        if tabs.count <= 1 {
+            let fresh = TabItem(title: L10n.tr("New Tab"))
+            tabs = [fresh]
+            selectedTabID = fresh.id
             return
         }
         let wasSelected = (selectedTabID == id)
@@ -559,11 +555,7 @@ private struct TabKeyMonitor: NSViewRepresentable {
                 onNewTab()
                 return nil
             case "w":
-                if isSingleTab() {
-                    window.performClose(nil)
-                } else {
-                    onCloseCurrentTab()
-                }
+                onCloseCurrentTab()
                 return nil
             case "1", "2", "3", "4", "5", "6", "7", "8", "9":
                 if let n = Int(chars) {
