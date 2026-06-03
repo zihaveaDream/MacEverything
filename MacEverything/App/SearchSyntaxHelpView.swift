@@ -74,6 +74,12 @@ struct SearchSyntaxHelpView: View {
             SyntaxRow("size:>=1gb", L10n.tr("At least 1 GB"))
             SyntaxRow("size:100kb..1mb", L10n.tr("Between 100 KB and 1 MB"))
             SyntaxNote(L10n.tr("Units: b, kb/k, mb/m, gb/g, tb/t"))
+            SyntaxRow("size:tiny", L10n.tr("0 – 10 KB"))
+            SyntaxRow("size:small", L10n.tr("10 KB – 100 KB"))
+            SyntaxRow("size:medium", L10n.tr("100 KB – 1 MB"))
+            SyntaxRow("size:large", L10n.tr("1 MB – 16 MB"))
+            SyntaxRow("size:huge", L10n.tr("16 MB – 128 MB"))
+            SyntaxRow("size:gigantic", L10n.tr("> 128 MB"))
         }
     }
 

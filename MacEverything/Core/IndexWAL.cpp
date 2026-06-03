@@ -157,6 +157,10 @@ bool IndexWAL::append(WALOp op, const std::string& fullPath, const FileRecord& r
         buf.append(reinterpret_cast<const char*>(&mod), sizeof(int64_t));
         buf.append(reinterpret_cast<const char*>(&record.inode), sizeof(uint64_t));
         buf.append(reinterpret_cast<const char*>(&record.devId), sizeof(int32_t));
+        int64_t birth = static_cast<int64_t>(record.birthTime);
+        buf.append(reinterpret_cast<const char*>(&birth), sizeof(int64_t));
+        int64_t access = static_cast<int64_t>(record.accessTime);
+        buf.append(reinterpret_cast<const char*>(&access), sizeof(int64_t));
     }
 
     // Write entry + CRC32
@@ -297,6 +301,10 @@ bool IndexWAL::writeRecord(FILE* f, const FileRecord& r) {
     if (fwrite(&mod, sizeof(int64_t), 1, f) != 1) return false;
     if (fwrite(&r.inode, sizeof(uint64_t), 1, f) != 1) return false;
     if (fwrite(&r.devId, sizeof(int32_t), 1, f) != 1) return false;
+    int64_t birth = static_cast<int64_t>(r.birthTime);
+    if (fwrite(&birth, sizeof(int64_t), 1, f) != 1) return false;
+    int64_t access = static_cast<int64_t>(r.accessTime);
+    if (fwrite(&access, sizeof(int64_t), 1, f) != 1) return false;
 
     return true;
 }
@@ -321,6 +329,12 @@ bool IndexWAL::readRecord(FILE* f, FileRecord& r) {
     r.modTime = static_cast<time_t>(mod);
     if (fread(&r.inode, sizeof(uint64_t), 1, f) != 1) return false;
     if (fread(&r.devId, sizeof(int32_t), 1, f) != 1) return false;
+    int64_t birth;
+    if (fread(&birth, sizeof(int64_t), 1, f) != 1) return false;
+    r.birthTime = static_cast<time_t>(birth);
+    int64_t access;
+    if (fread(&access, sizeof(int64_t), 1, f) != 1) return false;
+    r.accessTime = static_cast<time_t>(access);
 
     return true;
 }

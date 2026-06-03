@@ -168,9 +168,13 @@ static std::vector<RegexCache> cloneRegexCachePerThread(
 /// the query contains no string filters.
 static bool evalFilter(const QueryNode& node,
                        uint8_t recType, uint64_t recSize, time_t recModTime,
+                       time_t recBirthTime, time_t recAccessTime,
                        const char* nameData, uint16_t nameLen,
                        const char* pathData, uint16_t pathLen,
                        std::vector<char>& pathBuf) {
+    // UI commands (sort:, columns:) match everything — they're not real filters
+    if (node.isUICommand) return true;
+
     const auto& name = node.filterName;
 
     // __pathseg: internal filter — structured path segment matching
@@ -266,16 +270,17 @@ static bool evalFilter(const QueryNode& node,
                               node.numVal1, node.numVal2);
     }
 
-    // dc: / datecreated: — creation date (uses modTime as fallback since
-    // FileRecord doesn't store birthtime yet)
+    // dc: / datecreated: — creation date (birthTime; falls back to modTime if zero)
     if (name == "dc" || name == "datecreated") {
-        return compareNumeric(static_cast<uint64_t>(recModTime), node.op,
+        time_t t = recBirthTime != 0 ? recBirthTime : recModTime;
+        return compareNumeric(static_cast<uint64_t>(t), node.op,
                               node.numVal1, node.numVal2);
     }
 
-    // da: / dateaccessed: — access date (uses modTime as fallback)
+    // da: / dateaccessed: — access date (accessTime; falls back to modTime if zero)
     if (name == "da" || name == "dateaccessed") {
-        return compareNumeric(static_cast<uint64_t>(recModTime), node.op,
+        time_t t = recAccessTime != 0 ? recAccessTime : recModTime;
+        return compareNumeric(static_cast<uint64_t>(t), node.op,
                               node.numVal1, node.numVal2);
     }
 
@@ -418,6 +423,7 @@ static bool evalTerm(const QueryNode& node,
 /// Recursively evaluate AST node against a single record.
 static bool evalNode(const QueryNode& node,
                      uint8_t recType, uint64_t recSize, time_t recModTime,
+                     time_t recBirthTime, time_t recAccessTime,
                      const char* nameData, uint16_t nameLen,
                      const char* pathData, uint16_t pathLen,
                      const char* pinyinData, uint16_t pinyinLen,
@@ -435,6 +441,7 @@ static bool evalNode(const QueryNode& node,
         case QueryNodeType::AND:
             for (auto& child : node.children) {
                 if (!evalNode(*child, recType, recSize, recModTime,
+                              recBirthTime, recAccessTime,
                               nameData, nameLen, pathData, pathLen,
                               pinyinData, pinyinLen,
                               origNameData, origNameLen, origPathData, origPathLen,
@@ -446,6 +453,7 @@ static bool evalNode(const QueryNode& node,
         case QueryNodeType::OR:
             for (auto& child : node.children) {
                 if (evalNode(*child, recType, recSize, recModTime,
+                             recBirthTime, recAccessTime,
                              nameData, nameLen, pathData, pathLen,
                              pinyinData, pinyinLen,
                              origNameData, origNameLen, origPathData, origPathLen,
@@ -457,6 +465,7 @@ static bool evalNode(const QueryNode& node,
         case QueryNodeType::NOT:
             if (node.children.empty()) return true;
             return !evalNode(*node.children[0], recType, recSize, recModTime,
+                             recBirthTime, recAccessTime,
                              nameData, nameLen, pathData, pathLen,
                              pinyinData, pinyinLen,
                              origNameData, origNameLen, origPathData, origPathLen,
@@ -464,6 +473,7 @@ static bool evalNode(const QueryNode& node,
 
         case QueryNodeType::FILTER:
             return evalFilter(node, recType, recSize, recModTime,
+                              recBirthTime, recAccessTime,
                               nameData, nameLen, pathData, pathLen, pathBuf);
     }
     return false;
@@ -1001,6 +1011,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
             const auto* typesPtr = types_.data();
             const auto* sizesPtr = sizes_.data();
             const auto* modTimesPtr = modTimes_.data();
+            const auto* birthTimesPtr = birthTimes_.data();
+            const auto* accessTimesPtr = accessTimes_.data();
+            const size_t birthTimesSize = birthTimes_.size();
+            const size_t accessTimesSize = accessTimes_.size();
             const auto& namePool = namePool_;
             const auto& pinyinPool = pinyinInitialsPool_;
             const auto& origNamePool = origNamePool_;
@@ -1044,8 +1058,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                     me::simdToLowerAscii(lowerPathBuf.data(), opl);
                     const char* ond = origNamePool.data(idx);
                     uint16_t onl = origNamePool.length(idx);
+                    time_t bt = idx < birthTimesSize ? static_cast<time_t>(birthTimesPtr[idx]) : 0;
+                    time_t at = idx < accessTimesSize ? static_cast<time_t>(accessTimesPtr[idx]) : 0;
                     if (!evalNode(*astPtr, typesPtr[idx], sizesPtr[idx],
-                                  static_cast<time_t>(modTimesPtr[idx]),
+                                  static_cast<time_t>(modTimesPtr[idx]), bt, at,
                                   nd, nl, lowerPathBuf.data(), opl, pyd, pyl, ond, onl, opd, opl,
                                   localPathBuf, regCache)) continue;
                     uint8_t priority = 2;
@@ -1075,6 +1091,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
             const auto* smallTypesPtr = types_.data();
             const auto* smallSizesPtr = sizes_.data();
             const auto* smallModTimesPtr = modTimes_.data();
+            const auto* smallBirthTimesPtr = birthTimes_.data();
+            const auto* smallAccessTimesPtr = accessTimes_.data();
+            const size_t smallBirthTimesSize = birthTimes_.size();
+            const size_t smallAccessTimesSize = accessTimes_.size();
             for (size_t ci = 0; ci < candidateCount; ci++) {
                 if ((ci & 1023) == 0 && genPtr->load(std::memory_order_relaxed) != myGen) return {};
                 if (ci + PREFETCH_DIST < candidateCount) {
@@ -1099,8 +1119,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                 me::simdToLowerAscii(smallLowerPathBuf.data(), opl);
                 const char* ond = origNamePool_.data(idx);
                 uint16_t onl = origNamePool_.length(idx);
+                time_t bt = idx < smallBirthTimesSize ? static_cast<time_t>(smallBirthTimesPtr[idx]) : 0;
+                time_t at = idx < smallAccessTimesSize ? static_cast<time_t>(smallAccessTimesPtr[idx]) : 0;
                 if (!evalNode(*ast, smallTypesPtr[idx], smallSizesPtr[idx],
-                              static_cast<time_t>(smallModTimesPtr[idx]),
+                              static_cast<time_t>(smallModTimesPtr[idx]), bt, at,
                               nd, nl, smallLowerPathBuf.data(), opl, pyd, pyl, ond, onl, opd, opl,
                               pathBuf, regexCache)) continue;
                 uint8_t priority = 2;
@@ -1137,6 +1159,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
         const auto* typesPtr = types_.data();
         const auto* sizesPtr = sizes_.data();
         const auto* modTimesPtr = modTimes_.data();
+        const auto* birthTimesPtr2 = birthTimes_.data();
+        const auto* accessTimesPtr2 = accessTimes_.data();
+        const size_t birthTimesSize2 = birthTimes_.size();
+        const size_t accessTimesSize2 = accessTimes_.size();
         const auto& namePool = namePool_;
         const auto& pinyinPool = pinyinInitialsPool_;
         const auto& origNamePool = origNamePool_;
@@ -1168,8 +1194,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                 // Scalar pre-amble
                 for (; idx < alignedStart; idx++) {
                     if (typesPtr[idx] == 0) continue;
+                    time_t bt = idx < birthTimesSize2 ? static_cast<time_t>(birthTimesPtr2[idx]) : 0;
+                    time_t at = idx < accessTimesSize2 ? static_cast<time_t>(accessTimesPtr2[idx]) : 0;
                     if (!evalNode(*astPtr, typesPtr[idx], sizesPtr[idx],
-                                  static_cast<time_t>(modTimesPtr[idx]),
+                                  static_cast<time_t>(modTimesPtr[idx]), bt, at,
                                   nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
                                   localPathBuf, regCache)) continue;
                     local.push_back({static_cast<uint32_t>(idx), 2, 0});
@@ -1185,8 +1213,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                     while (liveMask) {
                         int bit = __builtin_ctz(liveMask);
                         size_t ri = idx + bit;
+                        time_t bt = ri < birthTimesSize2 ? static_cast<time_t>(birthTimesPtr2[ri]) : 0;
+                        time_t at = ri < accessTimesSize2 ? static_cast<time_t>(accessTimesPtr2[ri]) : 0;
                         if (evalNode(*astPtr, typesPtr[ri], sizesPtr[ri],
-                                     static_cast<time_t>(modTimesPtr[ri]),
+                                     static_cast<time_t>(modTimesPtr[ri]), bt, at,
                                      nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
                                      localPathBuf, regCache)) {
                             local.push_back({static_cast<uint32_t>(ri), 2, 0});
@@ -1198,8 +1228,10 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                 // Scalar tail
                 for (; idx < end; idx++) {
                     if (typesPtr[idx] == 0) continue;
+                    time_t bt = idx < birthTimesSize2 ? static_cast<time_t>(birthTimesPtr2[idx]) : 0;
+                    time_t at = idx < accessTimesSize2 ? static_cast<time_t>(accessTimesPtr2[idx]) : 0;
                     if (!evalNode(*astPtr, typesPtr[idx], sizesPtr[idx],
-                                  static_cast<time_t>(modTimesPtr[idx]),
+                                  static_cast<time_t>(modTimesPtr[idx]), bt, at,
                                   nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
                                   localPathBuf, regCache)) continue;
                     local.push_back({static_cast<uint32_t>(idx), 2, 0});
@@ -1225,9 +1257,11 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                     me::simdToLowerAscii(lowerPathBuf.data(), opl);
                     const char* ond = origNamePool.data(static_cast<uint32_t>(idx));
                     uint16_t onl = origNamePool.length(static_cast<uint32_t>(idx));
+                    time_t bt = idx < birthTimesSize2 ? static_cast<time_t>(birthTimesPtr2[idx]) : 0;
+                    time_t at = idx < accessTimesSize2 ? static_cast<time_t>(accessTimesPtr2[idx]) : 0;
 
                     if (!evalNode(*astPtr, typesPtr[idx], sizesPtr[idx],
-                                  static_cast<time_t>(modTimesPtr[idx]),
+                                  static_cast<time_t>(modTimesPtr[idx]), bt, at,
                                   nd, nl, lowerPathBuf.data(), opl, pyd, pyl, ond, onl, opd, opl,
                                   localPathBuf, regCache)) continue;
 

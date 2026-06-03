@@ -182,6 +182,9 @@ final class AppSettings: ObservableObject {
         static let enablePathSearchAcceleration = "settings.enablePathSearchAcceleration"
         static let enterKeyAction = "settings.enterKeyAction"
         static let showPreviewPanel = "settings.showPreviewPanel"
+        static let searchMacros = "settings.searchMacros"
+        static let accentColorHex = "settings.accentColorHex"
+        static let resultFontSize = "settings.resultFontSize"
         static let settingsSchemaVersion = "settings.schemaVersion"
     }
 
@@ -260,6 +263,19 @@ final class AppSettings: ObservableObject {
     @Published var enterKeyAction: EnterKeyAction { didSet { save(enterKeyAction.rawValue, Key.enterKeyAction) } }
     @Published var hideDockIcon: Bool { didSet { save(hideDockIcon, Key.hideDockIcon) } }
     @Published var showPreviewPanel: Bool { didSet { save(showPreviewPanel, Key.showPreviewPanel) } }
+    @Published var searchMacros: [String: String] {
+        didSet {
+            defaults.set(searchMacros, forKey: Key.searchMacros)
+        }
+    }
+    @Published var accentColorHex: String { didSet { save(accentColorHex, Key.accentColorHex) } }
+    @Published var resultFontSize: Double {
+        didSet {
+            let value = clamped(resultFontSize, 10.0, 20.0)
+            if value != resultFontSize { resultFontSize = value; return }
+            save(value, Key.resultFontSize)
+        }
+    }
 
     private let defaults = UserDefaults.standard
 
@@ -314,6 +330,9 @@ final class AppSettings: ObservableObject {
         enterKeyAction = EnterKeyAction(rawValue: defaults.string(forKey: Key.enterKeyAction) ?? "") ?? .openFile
         hideDockIcon = defaults.object(forKey: Key.hideDockIcon) as? Bool ?? false
         showPreviewPanel = defaults.object(forKey: Key.showPreviewPanel) as? Bool ?? false
+        searchMacros = defaults.dictionary(forKey: Key.searchMacros) as? [String: String] ?? [:]
+        accentColorHex = defaults.string(forKey: Key.accentColorHex) ?? "#FF8C00"
+        resultFontSize = defaults.object(forKey: Key.resultFontSize) as? Double ?? 13.0
 
         migrateSettingsIfNeeded()
     }

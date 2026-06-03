@@ -25,6 +25,8 @@ inline QueryNeeds analyzeQueryNeeds(const QueryNode& node) {
         break;
 
     case QueryNodeType::FILTER: {
+        // UI commands need no record fields
+        if (node.isUICommand) break;
         const auto& f = node.filterName;
         if (f == "ext") {
             needs.needsName = true;     // evalFilter still needs name data to extract extension

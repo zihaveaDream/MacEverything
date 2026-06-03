@@ -106,6 +106,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Parse a query string and return highlight hints extracted from the AST.
 - (NSArray<MEHighlightHint *> *)parseHighlightHints:(NSString *)query;
 
+/// Extract UI commands (sort:, columns:) from a query string.
+/// Returns a dictionary mapping command name (e.g. "sort") to its argument (e.g. "size").
+- (NSDictionary<NSString *, NSString *> *)extractUICommandsFromQuery:(NSString *)query;
+
 /// Total number of indexed records (including tombstones).
 - (uint32_t)recordCount;
 

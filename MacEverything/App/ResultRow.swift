@@ -131,6 +131,7 @@ struct ResultRow: View {
             Divider()
             Button(L10n.tr("Copy File")) { copyFiles(actionItems) }
             Button(L10n.tr("Copy Filename")) { copyFilenames(actionItems) }
+            Button(L10n.tr("Copy Path")) { copyPaths(actionItems) }
             Divider()
             Button(L10n.tr("Move to Trash")) { trashFiles(actionItems) }
             Button(L10n.tr("Open in Terminal")) { openInTerminal(item) }
@@ -386,6 +387,12 @@ struct ResultRow: View {
         guard !items.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(items.map(\.name).joined(separator: "\n"), forType: .string)
+    }
+
+    private func copyPaths(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(items.map(\.fullPath).joined(separator: "\n"), forType: .string)
     }
 
     private func trashFiles(_ items: [FileItem]) {

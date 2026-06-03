@@ -134,6 +134,8 @@ public:
         size_t typesBytes = 0;
         size_t sizesBytes = 0;
         size_t modTimesBytes = 0;
+        size_t birthTimesBytes = 0;
+        size_t accessTimesBytes = 0;
         size_t inodesBytes = 0;
         size_t devIdsBytes = 0;
         size_t pathIndexEntries = 0;
@@ -184,7 +186,9 @@ public:
                        std::vector<uint64_t>&& sizes,
                        std::vector<int64_t>&& modTimes,
                        std::vector<uint64_t>&& inodes,
-                       std::vector<int32_t>&& devIds);
+                       std::vector<int32_t>&& devIds,
+                       std::vector<int64_t>&& birthTimes = {},
+                       std::vector<int64_t>&& accessTimes = {});
 
     /// Complete Phase 2 of two-stage startup: build trigram indices in background,
     /// then swap under lock and replay mutations that occurred during build.
@@ -204,6 +208,8 @@ public:
         std::vector<int64_t> modTimes;
         std::vector<uint64_t> inodes;
         std::vector<int32_t> devIds;
+        std::vector<int64_t> birthTimes;
+        std::vector<int64_t> accessTimes;
         uint32_t liveCount;
     };
     V6Snapshot snapshotForV6() const;
@@ -366,6 +372,8 @@ public:
             rec.type = types_[idx];
             rec.size = sizes_[idx];
             rec.modTime = static_cast<time_t>(modTimes_[idx]);
+            rec.birthTime = idx < birthTimes_.size() ? static_cast<time_t>(birthTimes_[idx]) : 0;
+            rec.accessTime = idx < accessTimes_.size() ? static_cast<time_t>(accessTimes_[idx]) : 0;
             rec.inode = inodes_[idx];
             rec.devId = devIds_[idx];
             func(idx, rec, path);
@@ -387,6 +395,8 @@ public:
             rec.type = types_[i];
             rec.size = sizes_[i];
             rec.modTime = static_cast<time_t>(modTimes_[i]);
+            rec.birthTime = i < birthTimes_.size() ? static_cast<time_t>(birthTimes_[i]) : 0;
+            rec.accessTime = i < accessTimes_.size() ? static_cast<time_t>(accessTimes_[i]) : 0;
             rec.inode = inodes_[i];
             rec.devId = devIds_[i];
             func(i, rec, path);
@@ -406,6 +416,8 @@ public:
             rec.type = types_[i];
             rec.size = sizes_[i];
             rec.modTime = static_cast<time_t>(modTimes_[i]);
+            rec.birthTime = i < birthTimes_.size() ? static_cast<time_t>(birthTimes_[i]) : 0;
+            rec.accessTime = i < accessTimes_.size() ? static_cast<time_t>(accessTimes_[i]) : 0;
             rec.inode = inodes_[i];
             rec.devId = devIds_[i];
             func(i, rec, pathIndices_[i],
@@ -444,6 +456,8 @@ private:
     std::vector<uint8_t>  types_;          // 1=file, 2=directory, 0=tombstone
     std::vector<uint64_t> sizes_;          // file size in bytes
     std::vector<int64_t>  modTimes_;       // modification time (Unix epoch)
+    std::vector<int64_t>  birthTimes_;     // creation time (Unix epoch)
+    std::vector<int64_t>  accessTimes_;    // last access time (Unix epoch)
     std::vector<uint64_t> inodes_;         // inode number
     std::vector<int32_t>  devIds_;         // device ID
     std::unordered_map<std::string, uint32_t> pathLookup_; // path string -> pathPool_ index

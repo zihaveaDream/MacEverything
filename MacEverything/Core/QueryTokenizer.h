@@ -183,6 +183,8 @@ private:
             "content",
             // Type shorthand
             "type",
+            // UI commands (not real filters — they control sort/columns)
+            "sort", "columns",
         };
         return filters.count(name) > 0;
     }

@@ -34,8 +34,8 @@ inline void runWalCrcTests() {
         bool opened = wal.open(walPath);
         check(opened, "15.3a WAL open");
 
-        FileRecord r1{"file1.txt", "/tmp", 1, 100, 1000, 12345, 1};
-        FileRecord r2{"file2.txt", "/tmp/sub", 2, 200, 2000, 67890, 1};
+        FileRecord r1{"file1.txt", "/tmp", 1, 100, 1000, 0, 0, 12345, 1};
+        FileRecord r2{"file2.txt", "/tmp/sub", 2, 200, 2000, 0, 0, 67890, 1};
         check(wal.append(WALOp::Add, "/tmp/file1.txt", r1), "15.3b append Add");
         check(wal.append(WALOp::Update, "/tmp/sub/file2.txt", r2), "15.3c append Update");
         check(wal.append(WALOp::Remove, "/tmp/file1.txt"), "15.3d append Remove");
@@ -64,7 +64,7 @@ inline void runWalCrcTests() {
         IndexWAL wal;
         wal.setSyncInterval(0);
         wal.open(walPath);
-        FileRecord r{"f.txt", "/", 1, 10, 100, 111, 1};
+        FileRecord r{"f.txt", "/", 1, 10, 100, 0, 0, 111, 1};
         wal.append(WALOp::Add, "/f.txt", r);
         wal.append(WALOp::Add, "/g.txt", r);
         wal.append(WALOp::Add, "/h.txt", r);
@@ -104,7 +104,7 @@ inline void runWalCrcTests() {
         IndexWAL wal;
         wal.setSyncInterval(0);
         wal.open(walPath);
-        FileRecord r{"x.txt", "/a", 1, 50, 500, 999, 1};
+        FileRecord r{"x.txt", "/a", 1, 50, 500, 0, 0, 999, 1};
         wal.append(WALOp::Add, "/a/x.txt", r);
         wal.append(WALOp::Add, "/a/y.txt", r);
         wal.close();
@@ -205,7 +205,7 @@ inline void runWalCrcTests() {
         IndexWAL wal;
         wal.setSyncInterval(0);
         wal.open(walPath);
-        FileRecord r{"test.txt", "/tmp", 1, 10, 100, 1, 1};
+        FileRecord r{"test.txt", "/tmp", 1, 10, 100, 0, 0, 1, 1};
         bool result = wal.append(WALOp::Add, "/tmp/test.txt", r);
         check(!result, "15.8a append rejected when WAL at size limit");
         wal.close();

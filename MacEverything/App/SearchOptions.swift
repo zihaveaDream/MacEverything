@@ -41,12 +41,25 @@ class SearchOptions: ObservableObject {
     /// Build query string with prefixes for the C++ engine
     func buildQuery(_ keyword: String) -> String {
         guard !keyword.isEmpty else { return keyword }
+        let expanded = expandMacros(keyword)
         var prefix = ""
         if isRegex { prefix += "regex:" }
         if isCaseSensitive { prefix += "case:" }
         if isWholeWord { prefix += "ww:" }
         if isMatchFilename { prefix += "wfn:" }
-        return prefix + keyword
+        return prefix + expanded
+    }
+
+    /// Expand user-defined search macros (e.g., "mycode:" → "ext:swift;py;go")
+    private func expandMacros(_ query: String) -> String {
+        let macros = AppSettings.shared.searchMacros
+        guard !macros.isEmpty else { return query }
+        var result = query
+        for (name, expansion) in macros {
+            let token = name.hasSuffix(":") ? name : name + ":"
+            result = result.replacingOccurrences(of: token, with: expansion)
+        }
+        return result
     }
 }
 

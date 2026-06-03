@@ -19,7 +19,9 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
                                   std::vector<uint64_t>&& sizes,
                                   std::vector<int64_t>&& modTimes,
                                   std::vector<uint64_t>&& inodes,
-                                  std::vector<int32_t>&& devIds) {
+                                  std::vector<int32_t>&& devIds,
+                                  std::vector<int64_t>&& birthTimes,
+                                  std::vector<int64_t>&& accessTimes) {
     std::unique_lock lock(mutex_);
 
     uint32_t n = origNamePool.entryCount();
@@ -34,6 +36,17 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
     types_ = std::move(types);
     sizes_ = std::move(sizes);
     modTimes_ = std::move(modTimes);
+    // Fill with zeros if loading older v6 file that lacks these columns
+    if (birthTimes.size() == n) {
+        birthTimes_ = std::move(birthTimes);
+    } else {
+        birthTimes_.assign(n, 0);
+    }
+    if (accessTimes.size() == n) {
+        accessTimes_ = std::move(accessTimes);
+    } else {
+        accessTimes_.assign(n, 0);
+    }
     inodes_ = std::move(inodes);
     devIds_ = std::move(devIds);
 
@@ -286,6 +299,8 @@ SearchEngine::V6Snapshot SearchEngine::snapshotForV6() const {
     snap.modTimes = modTimes_;
     snap.inodes = inodes_;
     snap.devIds = devIds_;
+    snap.birthTimes = birthTimes_;
+    snap.accessTimes = accessTimes_;
     snap.liveCount = liveCount_.load(std::memory_order_relaxed);
     return snap;
 }

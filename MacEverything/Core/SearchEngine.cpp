@@ -38,6 +38,8 @@ void SearchEngine::tombstoneAt(uint32_t idx) {
     markPageDirty(idx);
     sizes_[idx] = 0;
     modTimes_[idx] = 0;
+    if (idx < birthTimes_.size()) birthTimes_[idx] = 0;
+    if (idx < accessTimes_.size()) accessTimes_[idx] = 0;
     if (idx < inodes_.size()) inodes_[idx] = 0;
     if (idx < devIds_.size()) devIds_[idx] = 0;
     if (options_.enablePinyinInitials) pinyinInitialsPool_.tombstone(idx);
@@ -90,6 +92,8 @@ SearchEngine::MemoryBreakdown SearchEngine::memoryBreakdown() const {
     m.typesBytes = types_.capacity() * sizeof(uint8_t);
     m.sizesBytes = sizes_.capacity() * sizeof(uint64_t);
     m.modTimesBytes = modTimes_.capacity() * sizeof(int64_t);
+    m.birthTimesBytes = birthTimes_.capacity() * sizeof(int64_t);
+    m.accessTimesBytes = accessTimes_.capacity() * sizeof(int64_t);
     m.inodesBytes = inodes_.capacity() * sizeof(uint64_t);
     m.devIdsBytes = devIds_.capacity() * sizeof(int32_t);
     m.pathIndexEntries = pathIndex_.size();
@@ -127,7 +131,9 @@ SearchEngine::MemoryBreakdown SearchEngine::memoryBreakdown() const {
     m.totalApproxBytes =
         m.origNamePoolBytes + m.namePoolBytes + m.pinyinInitialsPoolBytes +
         m.pathPoolBytes + m.pathIndicesBytes +
-        m.typesBytes + m.sizesBytes + m.modTimesBytes + m.inodesBytes +
+        m.typesBytes + m.sizesBytes + m.modTimesBytes +
+        m.birthTimesBytes + m.accessTimesBytes +
+        m.inodesBytes +
         m.devIdsBytes + m.pathIndexApproxBytes + m.pathLookupApproxBytes +
         m.lowerPathLookupApproxBytes + m.nameTrigramApproxBytes +
         m.pinyinTrigramApproxBytes + m.pathTrigramApproxBytes +
@@ -140,6 +146,8 @@ void SearchEngine::pushRecord(FileRecord&& rec) {
     types_.push_back(rec.type);
     sizes_.push_back(rec.size);
     modTimes_.push_back(static_cast<int64_t>(rec.modTime));
+    birthTimes_.push_back(static_cast<int64_t>(rec.birthTime));
+    accessTimes_.push_back(static_cast<int64_t>(rec.accessTime));
     inodes_.push_back(rec.inode);
     devIds_.push_back(rec.devId);
 }
@@ -254,12 +262,16 @@ void SearchEngine::loadRecords(std::vector<FileRecord>&& records) {
     types_.resize(n);
     sizes_.resize(n);
     modTimes_.resize(n);
+    birthTimes_.resize(n);
+    accessTimes_.resize(n);
     inodes_.resize(n);
     devIds_.resize(n);
     for (size_t i = 0; i < n; i++) {
         types_[i] = records[i].type;
         sizes_[i] = records[i].size;
         modTimes_[i] = static_cast<int64_t>(records[i].modTime);
+        birthTimes_[i] = static_cast<int64_t>(records[i].birthTime);
+        accessTimes_[i] = static_cast<int64_t>(records[i].accessTime);
         inodes_[i] = records[i].inode;
         devIds_[i] = records[i].devId;
     }
@@ -402,12 +414,16 @@ void SearchEngine::loadRecordsV5(std::vector<FileRecord>&& records,
     types_.resize(n);
     sizes_.resize(n);
     modTimes_.resize(n);
+    birthTimes_.resize(n);
+    accessTimes_.resize(n);
     inodes_.resize(n);
     devIds_.resize(n);
     for (size_t i = 0; i < n; i++) {
         types_[i] = records[i].type;
         sizes_[i] = records[i].size;
         modTimes_[i] = static_cast<int64_t>(records[i].modTime);
+        birthTimes_[i] = static_cast<int64_t>(records[i].birthTime);
+        accessTimes_[i] = static_cast<int64_t>(records[i].accessTime);
         inodes_[i] = records[i].inode;
         devIds_[i] = records[i].devId;
     }
@@ -534,6 +550,8 @@ FileRecord SearchEngine::getRecord(uint32_t index) const {
     r.path = pathPool_.str(pathIndices_[index]);
     r.size = sizes_[index];
     r.modTime = static_cast<time_t>(modTimes_[index]);
+    r.birthTime = index < birthTimes_.size() ? static_cast<time_t>(birthTimes_[index]) : 0;
+    r.accessTime = index < accessTimes_.size() ? static_cast<time_t>(accessTimes_[index]) : 0;
     r.inode = inodes_[index];
     r.devId = devIds_[index];
     return r;
@@ -851,6 +869,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     std::vector<uint8_t> snapTypes;
     std::vector<uint64_t> snapSizes;
     std::vector<int64_t> snapModTimes;
+    std::vector<int64_t> snapBirthTimes;
+    std::vector<int64_t> snapAccessTimes;
     std::vector<uint64_t> snapInodes;
     std::vector<int32_t> snapDevIds;
     StringPool snapNamePool;
@@ -865,6 +885,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         snapTypes = types_;
         snapSizes = sizes_;
         snapModTimes = modTimes_;
+        snapBirthTimes = birthTimes_;
+        snapAccessTimes = accessTimes_;
         snapInodes = inodes_;
         snapDevIds = devIds_;
         snapNamePool = namePool_;
@@ -896,11 +918,15 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     std::vector<uint8_t> cdTypes;
     std::vector<uint64_t> cdSizes;
     std::vector<int64_t> cdModTimes;
+    std::vector<int64_t> cdBirthTimes;
+    std::vector<int64_t> cdAccessTimes;
     std::vector<uint64_t> cdInodes;
     std::vector<int32_t> cdDevIds;
     cdTypes.reserve(snapSize);
     cdSizes.reserve(snapSize);
     cdModTimes.reserve(snapSize);
+    cdBirthTimes.reserve(snapSize);
+    cdAccessTimes.reserve(snapSize);
     cdInodes.reserve(snapSize);
     cdDevIds.reserve(snapSize);
     StringPool cdNamePool;
@@ -976,6 +1002,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         cdTypes.push_back(snapTypes[i]);
         cdSizes.push_back(snapSizes[i]);
         cdModTimes.push_back(snapModTimes[i]);
+        cdBirthTimes.push_back(i < snapBirthTimes.size() ? snapBirthTimes[i] : 0);
+        cdAccessTimes.push_back(i < snapAccessTimes.size() ? snapAccessTimes[i] : 0);
         cdInodes.push_back(snapInodes[i]);
         cdDevIds.push_back(snapDevIds[i]);
     }
@@ -1010,6 +1038,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         auto oldTypes = std::move(types_);
         auto oldSizes = std::move(sizes_);
         auto oldModTimes = std::move(modTimes_);
+        auto oldBirthTimes = std::move(birthTimes_);
+        auto oldAccessTimes = std::move(accessTimes_);
         auto oldInodes = std::move(inodes_);
         auto oldDevIds = std::move(devIds_);
         auto oldOrigNamePool = std::move(origNamePool_);
@@ -1025,6 +1055,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         types_ = std::move(cdTypes);
         sizes_ = std::move(cdSizes);
         modTimes_ = std::move(cdModTimes);
+        birthTimes_ = std::move(cdBirthTimes);
+        accessTimes_ = std::move(cdAccessTimes);
         inodes_ = std::move(cdInodes);
         devIds_ = std::move(cdDevIds);
         origNamePool_ = std::move(cdOrigNamePool);
@@ -1069,6 +1101,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
             types_.push_back(oldTypes[i]);
             sizes_.push_back(oldSizes[i]);
             modTimes_.push_back(oldModTimes[i]);
+            birthTimes_.push_back(i < oldBirthTimes.size() ? oldBirthTimes[i] : 0);
+            accessTimes_.push_back(i < oldAccessTimes.size() ? oldAccessTimes[i] : 0);
             inodes_.push_back(oldInodes[i]);
             devIds_.push_back(oldDevIds[i]);
             addPathTrigramsForRecord(newIdx);
@@ -1189,6 +1223,8 @@ std::vector<FileRecord> SearchEngine::exportRecords() const {
         r.type = types_[i];
         r.size = sizes_[i];
         r.modTime = static_cast<time_t>(modTimes_[i]);
+        r.birthTime = i < birthTimes_.size() ? static_cast<time_t>(birthTimes_[i]) : 0;
+        r.accessTime = i < accessTimes_.size() ? static_cast<time_t>(accessTimes_[i]) : 0;
         r.inode = inodes_[i];
         r.devId = devIds_[i];
         r.path = pathPool_.str(pathIndices_[i]);

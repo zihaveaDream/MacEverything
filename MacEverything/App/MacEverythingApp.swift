@@ -53,6 +53,13 @@ struct MacEverythingApp: App {
                     NotificationCenter.default.post(name: .copySelectedPath, object: nil)
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button(L10n.tr("Find in Results")) {
+                    NotificationCenter.default.post(name: .toggleFindbar, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: [.command])
             }
 
             CommandGroup(after: .toolbar) {
@@ -132,6 +139,7 @@ extension Notification.Name {
     static let closeSearchTab = Notification.Name("closeSearchTab")
     static let tabSearchTextChanged = Notification.Name("tabSearchTextChanged")
     static let copySelectedPath = Notification.Name("copySelectedPath")
+    static let toggleFindbar = Notification.Name("toggleFindbar")
 }
 
 // MARK: - Tab environment
@@ -190,6 +198,7 @@ struct TabbedSearchView: View {
                 onClose: closeTab(id:),
                 onCloseOthers: closeOtherTabs(keeping:),
                 onCloseToRight: closeTabsToRight(of:),
+                onMove: moveTab(id:before:),
                 onAdd: addTab
             )
 
@@ -272,6 +281,15 @@ struct TabbedSearchView: View {
         }
     }
 
+    private func moveTab(id draggedID: UUID, before targetID: UUID) {
+        guard let fromIndex = tabs.firstIndex(where: { $0.id == draggedID }),
+              let toIndex = tabs.firstIndex(where: { $0.id == targetID }),
+              fromIndex != toIndex else { return }
+        let tab = tabs.remove(at: fromIndex)
+        let insertAt = fromIndex < toIndex ? toIndex - 1 : toIndex
+        tabs.insert(tab, at: insertAt)
+    }
+
     private func closeOtherTabs(keeping id: UUID) {
         tabs.removeAll { $0.id != id }
         selectedTabID = id
@@ -310,7 +328,10 @@ private struct TabBarView: View {
     let onClose: (UUID) -> Void
     let onCloseOthers: (UUID) -> Void
     let onCloseToRight: (UUID) -> Void
+    let onMove: (UUID, UUID) -> Void
     let onAdd: () -> Void
+
+    @State private var dropTargetID: UUID?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -323,6 +344,27 @@ private struct TabBarView: View {
                     onSelect: { onSelect(tab.id) },
                     onClose: { onClose(tab.id) }
                 )
+                .overlay(alignment: .leading) {
+                    if dropTargetID == tab.id {
+                        Rectangle().fill(Color.accentColor).frame(width: 2)
+                    }
+                }
+                .draggable(tab.id.uuidString) {
+                    Text(tab.title)
+                        .font(.system(size: 11))
+                        .padding(4)
+                        .background(Color(nsColor: .controlBackgroundColor))
+                }
+                .dropDestination(for: String.self) { items, _ in
+                    dropTargetID = nil
+                    guard let raw = items.first,
+                          let draggedID = UUID(uuidString: raw),
+                          draggedID != tab.id else { return false }
+                    onMove(draggedID, tab.id)
+                    return true
+                } isTargeted: { targeted in
+                    dropTargetID = targeted ? tab.id : (dropTargetID == tab.id ? nil : dropTargetID)
+                }
                 .contextMenu {
                     Button(L10n.tr("Close Tab")) { onClose(tab.id) }
                     Button(L10n.tr("Close Other Tabs")) { onCloseOthers(tab.id) }

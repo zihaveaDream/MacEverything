@@ -330,6 +330,8 @@ class SearchViewModel: ObservableObject {
     @Published var renameRequestedItemID: String? = nil
     @Published var quickFilter: QuickFilter = .all
     @Published var pathFilter: String = ""
+    @Published var findbarFilter: String = ""
+    @Published var showFindbar: Bool = false
 
     @Published var highlightHints: [HighlightHint] = []
 
@@ -526,6 +528,7 @@ class SearchViewModel: ObservableObject {
         let gen = searchGeneration
         let sessionId = self.sessionId
         let query = composedQuery(for: keyword)
+        applyUICommands(from: query)
         Task.detached { [weak self] in
             let start = CFAbsoluteTimeGetCurrent()
             // P-4: Use batch method — single engine lock, no NSNumber boxing
@@ -853,7 +856,7 @@ class SearchViewModel: ObservableObject {
     }
 
     private func applySortedResults(pageSize: Int) {
-        cachedItems = sorted(filteredByPath(sourceItems))
+        cachedItems = sorted(filteredByFindbar(filteredByPath(sourceItems)))
         loadedCount = min(pageSize, cachedItems.count)
         displayItems = Array(cachedItems.prefix(loadedCount))
         selectedItemIDs = selectedItemIDs.intersection(Set(displayItems.map(\.id)))
@@ -983,6 +986,8 @@ class SearchViewModel: ObservableObject {
         "audio:", "video:", "pic:", "doc:", "exe:", "zip:",
         // Other
         "content:", "type:",
+        // UI commands
+        "sort:", "columns:",
     ]
 
     private static func systemKeywordMatch(for text: String) -> String? {
@@ -1080,10 +1085,87 @@ class SearchViewModel: ObservableObject {
         return query
     }
 
+    /// Extract UI commands (sort:, columns:) from the query and apply to settings.
+    private func applyUICommands(from query: String) {
+        let commands = bridge.extractUICommands(fromQuery: query)
+        guard !commands.isEmpty else { return }
+
+        if let sortArg = commands["sort"] {
+            let lower = sortArg.lowercased()
+            // Direction keywords
+            if lower == "ascending" || lower == "asc" {
+                if !settings.sortAscending { settings.sortAscending = true }
+            } else if lower == "descending" || lower == "desc" {
+                if settings.sortAscending { settings.sortAscending = false }
+            }
+            // Field keywords
+            else if let field = sortFieldFromString(lower) {
+                if settings.sortField != field {
+                    settings.sortField = field
+                    // Default direction: name/ext/path ascending, size/modified descending
+                    switch field {
+                    case .size, .modified:
+                        settings.sortAscending = false
+                    default:
+                        settings.sortAscending = true
+                    }
+                }
+            }
+        }
+
+        if let colArg = commands["columns"] {
+            applyColumnsCommand(colArg)
+        }
+    }
+
+    private func sortFieldFromString(_ s: String) -> SortField? {
+        switch s {
+        case "name":                    return .name
+        case "size":                    return .size
+        case "modified", "dm", "date":  return .modified
+        case "ext", "extension":        return .ext
+        case "path":                    return .path
+        case "relevance", "default":    return .relevance
+        default:                        return nil
+        }
+    }
+
+    private func applyColumnsCommand(_ arg: String) {
+        let cols = Set(arg.lowercased().split(separator: ";").map(String.init))
+        let wantSize = cols.contains("size")
+        let wantDm = cols.contains("dm") || cols.contains("modified")
+        let wantExt = cols.contains("ext") || cols.contains("extension")
+        let wantPath = cols.contains("path")
+        if settings.showSize != wantSize { settings.showSize = wantSize }
+        if settings.showModifiedDate != wantDm { settings.showModifiedDate = wantDm }
+        if settings.showExtension != wantExt { settings.showExtension = wantExt }
+        if settings.showPath != wantPath { settings.showPath = wantPath }
+    }
+
     private func filteredByPath(_ items: [FileItem]) -> [FileItem] {
         let needle = pathFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return items }
         return items.filter { $0.fullPath.localizedCaseInsensitiveContains(needle) }
+    }
+
+    private func filteredByFindbar(_ items: [FileItem]) -> [FileItem] {
+        let needle = findbarFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return items }
+        return items.filter { $0.name.localizedCaseInsensitiveContains(needle) }
+    }
+
+    func onFindbarFilterChanged() {
+        guard service.scanComplete else { return }
+        applySortedResults(pageSize: max(loadedCount, Self.pageSize))
+        totalMatches = cachedItems.count
+    }
+
+    func toggleFindbar() {
+        showFindbar.toggle()
+        if !showFindbar {
+            findbarFilter = ""
+            onFindbarFilterChanged()
+        }
     }
 
     private func filteredByQuickFilter(_ items: [FileItem]) -> [FileItem] {

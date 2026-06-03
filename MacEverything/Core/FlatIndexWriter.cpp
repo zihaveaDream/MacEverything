@@ -281,6 +281,22 @@ bool FlatIndexWriter::fullRewrite(SearchEngine& engine, const IndexMetadata& met
         fillSection(9, kSectionMetadataKV, offset, size, crc);
     }
 
+    // Section 11: BIRTH_TIMES
+    {
+        uint64_t offset = static_cast<uint64_t>(ftell(f));
+        uint32_t size, crc;
+        ok = ok && writeArraySection(f, snap.birthTimes, size, crc);
+        fillSection(10, kSectionBirthTimes, offset, size, crc);
+    }
+
+    // Section 12: ACCESS_TIMES
+    {
+        uint64_t offset = static_cast<uint64_t>(ftell(f));
+        uint32_t size, crc;
+        ok = ok && writeArraySection(f, snap.accessTimes, size, crc);
+        fillSection(11, kSectionAccessTimes, offset, size, crc);
+    }
+
     if (!ok) {
         fclose(f); remove(tmpPath.c_str()); return false;
     }
@@ -491,6 +507,16 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
     if (!readArrayDirect(kSectionInodes, inodes, n, "INODES")) { fclose(f); return false; }
     if (!readArrayDirect(kSectionDevIds, devIds, n, "DEV_IDS")) { fclose(f); return false; }
 
+    // Optional columns: birthTimes and accessTimes (zero-fill if absent from older v6 files)
+    std::vector<int64_t> birthTimes;
+    std::vector<int64_t> accessTimes;
+    if (sectionIdx[kSectionBirthTimes] != 0xFFFFFFFF) {
+        if (!readArrayDirect(kSectionBirthTimes, birthTimes, n, "BIRTH_TIMES")) { fclose(f); return false; }
+    }
+    if (sectionIdx[kSectionAccessTimes] != 0xFFFFFFFF) {
+        if (!readArrayDirect(kSectionAccessTimes, accessTimes, n, "ACCESS_TIMES")) { fclose(f); return false; }
+    }
+
     // Metadata (optional)
     IndexMetadata meta;
     meta.formatVersion = 6;
@@ -518,7 +544,9 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
         std::move(sizes),
         std::move(modTimes),
         std::move(inodes),
-        std::move(devIds)
+        std::move(devIds),
+        std::move(birthTimes),
+        std::move(accessTimes)
     );
 
     LOG_INFO("FlatIndexWriter", "v6 loaded: " << n << " records, lastEventId="

@@ -41,6 +41,10 @@ struct QueryNode {
     // --- AND / OR / NOT: children ---
     std::vector<std::unique_ptr<QueryNode>> children;
 
+    // --- UI command fields (sort:, columns:) ---
+    bool isUICommand = false;    // true for sort:/columns: — not a real filter
+    std::string uiAction;        // filter name that triggered the UI command
+
     // --- FILTER fields ---
     std::string filterName;  // "ext", "size", "dm", etc.
     std::string filterArg;   // raw argument string

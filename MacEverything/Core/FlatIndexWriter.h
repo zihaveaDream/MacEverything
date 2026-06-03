@@ -48,8 +48,10 @@ public:
     static constexpr uint32_t kSectionInodes         = 9;
     static constexpr uint32_t kSectionDevIds         = 10;
     static constexpr uint32_t kSectionMetadataKV     = 11;
-    static constexpr uint32_t kSectionCount          = 10;  // excludes legacy kSectionLowerPathPool
-    static constexpr uint32_t kSectionCountLegacy    = 11;  // v6 files written before lowerPathPool removal
+    static constexpr uint32_t kSectionBirthTimes     = 12;
+    static constexpr uint32_t kSectionAccessTimes    = 13;
+    static constexpr uint32_t kSectionCount          = 12;  // excludes legacy kSectionLowerPathPool
+    static constexpr uint32_t kSectionCountLegacy    = 13;  // max section ID for lookup table
 
 private:
     std::string path_;

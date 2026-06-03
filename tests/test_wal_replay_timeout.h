@@ -15,7 +15,7 @@ static void runWalReplayTimeoutTest() {
     {
         std::vector<FileRecord> records;
         for (int i = 0; i < 100; i++) {
-            records.push_back({"file" + std::to_string(i) + ".txt", "/tmp", 1, 100, time(nullptr), static_cast<uint64_t>(i + 1), 1});
+            records.push_back({"file" + std::to_string(i) + ".txt", "/tmp", 1, 100, time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1});
         }
         engine->loadRecords(std::move(records));
         IndexMetadata meta;
@@ -28,7 +28,7 @@ static void runWalReplayTimeoutTest() {
         IndexWAL wal;
         wal.open(walPath);
         for (int i = 0; i < 1000; i++) {
-            FileRecord r{"walfile" + std::to_string(i) + ".txt", "/tmp/wal", 1, 50, time(nullptr), static_cast<uint64_t>(10000 + i), 1};
+            FileRecord r{"walfile" + std::to_string(i) + ".txt", "/tmp/wal", 1, 50, time(nullptr), 0, 0, static_cast<uint64_t>(10000 + i), 1};
             wal.append(WALOp::Add, "/tmp/wal/walfile" + std::to_string(i) + ".txt", r);
         }
         wal.close();
@@ -47,7 +47,7 @@ static void runWalReplayTimeoutTest() {
     {
         auto testEngine = std::make_shared<SearchEngine>();
         std::vector<FileRecord> records;
-        records.push_back({"test.txt", "/tmp", 1, 100, time(nullptr), 1, 1});
+        records.push_back({"test.txt", "/tmp", 1, 100, time(nullptr), 0, 0, 1, 1});
         testEngine->loadRecords(std::move(records));
         check(testEngine->liveRecordCount() == 1, "C14: Engine has 1 record before reset");
         testEngine->loadRecords({}); // reset

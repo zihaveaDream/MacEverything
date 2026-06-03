@@ -15,9 +15,9 @@ static void runIndexMetadataTests() {
     {
         SearchEngine engine;
         std::vector<FileRecord> records;
-        records.push_back({"file1.txt", "/tmp", 1, 100, 1000, 12345, 1});
-        records.push_back({"file2.cpp", "/src", 1, 200, 2000, 67890, 1});
-        records.push_back({"mydir", "/var", 2, 0, 3000, 11111, 2});
+        records.push_back({"file1.txt", "/tmp", 1, 100, 1000, 0, 0, 12345, 1});
+        records.push_back({"file2.cpp", "/src", 1, 200, 2000, 0, 0, 67890, 1});
+        records.push_back({"mydir", "/var", 2, 0, 3000, 0, 0, 11111, 2});
         engine.loadRecords(std::move(records));
 
         IndexMetadata meta;

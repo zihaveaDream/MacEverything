@@ -222,9 +222,9 @@ static void runMemoryOptimizationTests() {
         {
             SearchEngine engine;
             std::vector<FileRecord> records;
-            records.push_back({"persist_a.txt", "/save/dir1", 1, 111, 1001, 9001, 42});
-            records.push_back({"persist_b.txt", "/save/dir1", 1, 222, 2002, 9002, 42});
-            records.push_back({"persist_c.txt", "/save/dir2", 1, 333, 3003, 9003, 43});
+            records.push_back({"persist_a.txt", "/save/dir1", 1, 111, 1001, 0, 0, 9001, 42});
+            records.push_back({"persist_b.txt", "/save/dir1", 1, 222, 2002, 0, 0, 9002, 42});
+            records.push_back({"persist_c.txt", "/save/dir2", 1, 333, 3003, 0, 0, 9003, 43});
             engine.loadRecords(std::move(records));
 
             IndexMetadata meta;

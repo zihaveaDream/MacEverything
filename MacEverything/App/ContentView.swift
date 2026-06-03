@@ -47,7 +47,7 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 26, weight: .medium))
-                    .foregroundColor(.orange)
+                    .foregroundColor(Color(hex: settings.accentColorHex))
                 HighlightedSearchField(
                     text: $viewModel.searchText,
                     placeholder: settings.contentIndexingEnabled
@@ -117,7 +117,7 @@ struct ContentView: View {
             .cornerRadius(10)
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.orange, lineWidth: 2)
+                    .stroke(Color(hex: settings.accentColorHex), lineWidth: 2)
             )
             .padding(.horizontal, 8)
             .padding(.top, 8)
@@ -195,6 +195,43 @@ struct ContentView: View {
             .accessibilityIdentifier("statusBar")
 
             Divider()
+
+            // Findbar (⌘F)
+            if viewModel.showFindbar {
+                HStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .foregroundColor(.orange)
+                    TextField(L10n.tr("Find in results..."), text: $viewModel.findbarFilter)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .onChange(of: viewModel.findbarFilter) {
+                            viewModel.onFindbarFilterChanged()
+                        }
+                    if !viewModel.findbarFilter.isEmpty {
+                        Button {
+                            viewModel.findbarFilter = ""
+                            viewModel.onFindbarFilterChanged()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        viewModel.toggleFindbar()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: .controlBackgroundColor))
+
+                Divider()
+            }
 
             // Results list
             if service.isScanning {
@@ -462,6 +499,10 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in
             scrollViewID += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .toggleFindbar)) { _ in
+            guard hostWindow?.isKeyWindow == true else { return }
+            viewModel.toggleFindbar()
         }
         .onReceive(NotificationCenter.default.publisher(for: .copySelectedPath)) { _ in
             guard hostWindow?.isKeyWindow == true else { return }

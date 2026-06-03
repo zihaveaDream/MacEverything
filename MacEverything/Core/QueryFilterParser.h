@@ -19,6 +19,13 @@ public:
         const auto& name = node.filterName;
         const auto& arg = node.filterArg;
 
+        // UI commands: sort:/columns: — mark as UI commands, not real filters
+        if (name == "sort" || name == "columns") {
+            node.isUICommand = true;
+            node.uiAction = name;
+            return;
+        }
+
         if (name == "ext") {
             parseExt(node, arg);
         } else if (name == "size") {
@@ -103,8 +110,24 @@ private:
     }
 
     /// Parse size:>1mb, size:<500kb, size:>=1gb, size:100kb..1mb, size:1024
+    /// Also supports named constants: tiny, small, medium, large, huge, gigantic
     static void parseSize(QueryNode& node, const std::string& arg) {
-        parseNumericWithUnits(node, arg);
+        std::string lower = me::toLower(arg);
+        if (lower == "tiny") {
+            node.op = CompareOp::RANGE; node.numVal1 = 0; node.numVal2 = 10 * 1024ULL;
+        } else if (lower == "small") {
+            node.op = CompareOp::RANGE; node.numVal1 = 10 * 1024ULL; node.numVal2 = 100 * 1024ULL;
+        } else if (lower == "medium") {
+            node.op = CompareOp::RANGE; node.numVal1 = 100 * 1024ULL; node.numVal2 = 1024ULL * 1024;
+        } else if (lower == "large") {
+            node.op = CompareOp::RANGE; node.numVal1 = 1024ULL * 1024; node.numVal2 = 16ULL * 1024 * 1024;
+        } else if (lower == "huge") {
+            node.op = CompareOp::RANGE; node.numVal1 = 16ULL * 1024 * 1024; node.numVal2 = 128ULL * 1024 * 1024;
+        } else if (lower == "gigantic") {
+            node.op = CompareOp::GE; node.numVal1 = 128ULL * 1024 * 1024;
+        } else {
+            parseNumericWithUnits(node, arg);
+        }
     }
 
     /// Parse a plain numeric comparison: len:>10, depth:<3, depth:5

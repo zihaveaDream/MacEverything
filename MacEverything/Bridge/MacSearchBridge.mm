@@ -461,6 +461,32 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
     return result;
 }
 
+/// Walk AST to collect UI command nodes (sort:, columns:).
+static void collectUICommands(const QueryNode& node,
+                              NSMutableDictionary<NSString *, NSString *> *dict) {
+    if (node.type == QueryNodeType::FILTER && node.isUICommand) {
+        NSString *key = [NSString stringWithUTF8String:node.uiAction.c_str()];
+        NSString *val = [NSString stringWithUTF8String:node.filterArg.c_str()];
+        if (key && val) dict[key] = val;
+        return;
+    }
+    for (auto& child : node.children) {
+        collectUICommands(*child, dict);
+    }
+}
+
+- (NSDictionary<NSString *, NSString *> *)extractUICommandsFromQuery:(NSString *)query {
+    std::string q([query UTF8String]);
+    if (q.empty()) return @{};
+
+    auto ast = QueryParser::parse(q);
+    if (!ast) return @{};
+
+    NSMutableDictionary<NSString *, NSString *> *result = [NSMutableDictionary dictionary];
+    collectUICommands(*ast, result);
+    return result;
+}
+
 - (uint32_t)recordCount {
     return _serviceEngine->recordCount();
 }

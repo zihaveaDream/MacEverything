@@ -2,6 +2,18 @@ import SwiftUI
 import ServiceManagement
 import AppKit
 
+extension Color {
+    init(hex: String) {
+        let hex = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        var rgbValue: UInt64 = 0
+        Scanner(string: hex).scanHexInt64(&rgbValue)
+        let r = Double((rgbValue & 0xFF0000) >> 16) / 255.0
+        let g = Double((rgbValue & 0x00FF00) >> 8) / 255.0
+        let b = Double(rgbValue & 0x0000FF) / 255.0
+        self.init(red: r, green: g, blue: b)
+    }
+}
+
 struct GeneralSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var newIndexPath = ""
@@ -11,6 +23,8 @@ struct GeneralSettingsView: View {
     @State private var newContentSearchExcludedPath = ""
     @State private var showingResetIndexDefaultsConfirmation = false
     @State private var showingClearContentIndexConfirmation = false
+    @State private var newMacroName = ""
+    @State private var newMacroExpansion = ""
     @State private var mainIndexBaseBytes: UInt64 = 0
     @State private var mainIndexWalBytes: UInt64 = 0
     @State private var mainIndexLegacyBytes: UInt64 = 0
@@ -63,6 +77,22 @@ struct GeneralSettingsView: View {
                 .padding()
             }
             .tabItem { Text(L10n.tr("Search & Results")) }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    macroSection
+                }
+                .padding()
+            }
+            .tabItem { Text(L10n.tr("Search Macros")) }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    appearanceSection
+                }
+                .padding()
+            }
+            .tabItem { Text(L10n.tr("Appearance")) }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -530,6 +560,111 @@ struct GeneralSettingsView: View {
             Toggle(L10n.tr("Automatic index maintenance"), isOn: $settings.automaticMaintenanceEnabled)
             Button(L10n.tr("Rebuild Index")) {
                 NotificationCenter.default.post(name: .rebuildIndex, object: nil)
+            }
+        }
+    }
+
+    private var appearanceSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsSection(title: L10n.tr("Accent Color")) {
+                HStack(spacing: 12) {
+                    ForEach(["#FF8C00", "#007AFF", "#34C759", "#FF3B30", "#AF52DE", "#FF9500"], id: \.self) { hex in
+                        Circle()
+                            .fill(Color(hex: hex))
+                            .frame(width: 24, height: 24)
+                            .overlay(
+                                Circle()
+                                    .stroke(settings.accentColorHex == hex ? Color.primary : Color.clear, lineWidth: 2)
+                            )
+                            .onTapGesture {
+                                settings.accentColorHex = hex
+                            }
+                    }
+                }
+            }
+
+            SettingsSection(title: L10n.tr("Result Font Size")) {
+                HStack {
+                    Slider(value: $settings.resultFontSize, in: 10...20, step: 1)
+                        .frame(width: 200)
+                    Text("\(Int(settings.resultFontSize)) pt")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                        .frame(width: 40)
+                }
+            }
+
+            SettingsSection(title: L10n.tr("Result Density")) {
+                Picker("", selection: $settings.resultDensity) {
+                    ForEach(ResultDensity.allCases) { density in
+                        Text(density.title).tag(density)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+            }
+
+            SettingsSection(title: L10n.tr("Zoom")) {
+                HStack {
+                    Slider(value: $settings.viewZoomLevel, in: AppSettings.minZoom...AppSettings.maxZoom, step: AppSettings.zoomStep)
+                        .frame(width: 200)
+                    Text(String(format: "%.0f%%", settings.viewZoomLevel * 100))
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                        .frame(width: 50)
+                    Button(L10n.tr("Reset")) {
+                        settings.viewZoomLevel = 1.0
+                    }
+                }
+            }
+        }
+    }
+
+    private var macroSection: some View {
+        SettingsSection(title: L10n.tr("Search Macros")) {
+            Text(L10n.tr("Define custom search shortcuts. For example, \"mycode\" → \"ext:swift;py;go\" lets you type mycode: to search those extensions."))
+                .font(.callout)
+                .foregroundColor(.secondary)
+
+            ForEach(settings.searchMacros.sorted(by: { $0.key < $1.key }), id: \.key) { name, expansion in
+                HStack {
+                    Text(name + ":")
+                        .font(.system(.body, design: .monospaced))
+                        .frame(width: 120, alignment: .leading)
+                    Text(expansion)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button(role: .destructive) {
+                        settings.searchMacros.removeValue(forKey: name)
+                    } label: {
+                        Image(systemName: "minus.circle.fill")
+                            .foregroundColor(.red)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField(L10n.tr("Name"), text: $newMacroName)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 120)
+                Text("→")
+                    .foregroundColor(.secondary)
+                TextField(L10n.tr("Expansion (e.g., ext:swift;py;go)"), text: $newMacroExpansion)
+                    .textFieldStyle(.roundedBorder)
+                Button(L10n.tr("Add")) {
+                    let name = newMacroName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: ":", with: "")
+                    let expansion = newMacroExpansion.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty, !expansion.isEmpty else { return }
+                    settings.searchMacros[name] = expansion
+                    newMacroName = ""
+                    newMacroExpansion = ""
+                }
+                .disabled(newMacroName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                       || newMacroExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }

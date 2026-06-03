@@ -245,6 +245,8 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                         | ATTR_CMN_ERROR
                         | ATTR_CMN_DEVID
                         | ATTR_CMN_OBJTYPE
+                        | ATTR_CMN_CRTIME
+                        | ATTR_CMN_ACCTIME
                         | ATTR_CMN_MODTIME
                         | ATTR_CMN_FILEID;
     attrList.fileattr = ATTR_FILE_DATALENGTH;
@@ -313,21 +315,35 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                 field += sizeof(fsobj_type_t);
             }
 
-            // 7. Modification time (ATTR_CMN_MODTIME = 0x400)
+            // 7. Creation time (ATTR_CMN_CRTIME = 0x100)
+            struct timespec crtime = {};
+            if (returned.commonattr & ATTR_CMN_CRTIME) {
+                memcpy(&crtime, field, sizeof(struct timespec));
+                field += sizeof(struct timespec);
+            }
+
+            // 8. Access time (ATTR_CMN_ACCTIME = 0x200)
+            struct timespec acctime = {};
+            if (returned.commonattr & ATTR_CMN_ACCTIME) {
+                memcpy(&acctime, field, sizeof(struct timespec));
+                field += sizeof(struct timespec);
+            }
+
+            // 9. Modification time (ATTR_CMN_MODTIME = 0x400)
             struct timespec modtime = {};
             if (returned.commonattr & ATTR_CMN_MODTIME) {
                 memcpy(&modtime, field, sizeof(struct timespec));
                 field += sizeof(struct timespec);
             }
 
-            // 8. File ID (ATTR_CMN_FILEID = 0x02000000)
+            // 10. File ID (ATTR_CMN_FILEID = 0x02000000)
             uint64_t fileid = 0;
             if (returned.commonattr & ATTR_CMN_FILEID) {
                 memcpy(&fileid, field, sizeof(uint64_t));
                 field += sizeof(uint64_t);
             }
 
-            // 9. Data length (ATTR_FILE_DATALENGTH = 0x200, file attr, only for VREG)
+            // 11. Data length (ATTR_FILE_DATALENGTH = 0x200, file attr, only for VREG)
             off_t datalength = 0;
             if (returned.fileattr & ATTR_FILE_DATALENGTH) {
                 memcpy(&datalength, field, sizeof(off_t));
@@ -385,7 +401,8 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                     stats_.dirCount.fetch_add(1, std::memory_order_relaxed);
                     threadResults_[threadIndex].push_back({name, dirPath,
                         static_cast<uint8_t>(isAppBundle ? 5 : 2),
-                        0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                        0, modtime.tv_sec, crtime.tv_sec, acctime.tv_sec,
+                        fileid, static_cast<int32_t>(devid)});
                 }
             } else if (objtype == VREG) {
                 if (shouldExclude(childPath, name, false)) {
@@ -393,21 +410,21 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                     continue;
                 }
                 stats_.fileCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 1, static_cast<uint64_t>(datalength), modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                threadResults_[threadIndex].push_back({name, dirPath, 1, static_cast<uint64_t>(datalength), modtime.tv_sec, crtime.tv_sec, acctime.tv_sec, fileid, static_cast<int32_t>(devid)});
             } else if (objtype == VLNK) {
                 if (shouldExclude(childPath, name, false)) {
                     entry = nextEntry;
                     continue;
                 }
                 stats_.symlinkCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 3, 0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                threadResults_[threadIndex].push_back({name, dirPath, 3, 0, modtime.tv_sec, crtime.tv_sec, acctime.tv_sec, fileid, static_cast<int32_t>(devid)});
             } else {
                 if (shouldExclude(childPath, name, false)) {
                     entry = nextEntry;
                     continue;
                 }
                 stats_.otherCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 4, 0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                threadResults_[threadIndex].push_back({name, dirPath, 4, 0, modtime.tv_sec, crtime.tv_sec, acctime.tv_sec, fileid, static_cast<int32_t>(devid)});
             }
 
             entry = nextEntry;

@@ -40,7 +40,7 @@ static void runWalBatchReplayTests() {
         wal.open(walPath);
         for (int i = 0; i < 30; i++) {
             FileRecord r{"added" + std::to_string(i) + ".txt", "/data/new", 1, 200,
-                         time(nullptr), static_cast<uint64_t>(1000 + i), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(1000 + i), 1};
             wal.append(WALOp::Add, "/data/new/added" + std::to_string(i) + ".txt", r);
         }
         wal.close();
@@ -106,7 +106,7 @@ static void runWalBatchReplayTests() {
         wal.open(walPath);
         for (int i = 0; i < 5; i++) {
             FileRecord r{"doc" + std::to_string(i) + ".txt", "/upd", 1, 999,
-                         time(nullptr), static_cast<uint64_t>(i + 1), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1};
             wal.append(WALOp::Update, "/upd/doc" + std::to_string(i) + ".txt", r);
         }
         wal.close();
@@ -146,12 +146,12 @@ static void runWalBatchReplayTests() {
         }
         for (int i = 20; i < 30; i++) {
             FileRecord r{"mix" + std::to_string(i) + ".txt", "/mix", 1, 555,
-                         time(nullptr), static_cast<uint64_t>(i + 1), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1};
             wal.append(WALOp::Update, "/mix/mix" + std::to_string(i) + ".txt", r);
         }
         for (int i = 0; i < 15; i++) {
             FileRecord r{"new" + std::to_string(i) + ".txt", "/mix/sub", 1, 300,
-                         time(nullptr), static_cast<uint64_t>(2000 + i), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(2000 + i), 1};
             wal.append(WALOp::Add, "/mix/sub/new" + std::to_string(i) + ".txt", r);
         }
         wal.close();
@@ -168,7 +168,7 @@ static void runWalBatchReplayTests() {
         cleanup();
         auto engine = std::make_shared<SearchEngine>();
         std::vector<FileRecord> base;
-        base.push_back({"exists.txt", "/dup", 1, 100, time(nullptr), 1, 1});
+        base.push_back({"exists.txt", "/dup", 1, 100, time(nullptr), 0, 0, 1, 1});
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
         meta.lastEventId = 50;
@@ -176,7 +176,7 @@ static void runWalBatchReplayTests() {
 
         IndexWAL wal;
         wal.open(walPath);
-        FileRecord r{"exists.txt", "/dup", 1, 777, time(nullptr), 1, 1};
+        FileRecord r{"exists.txt", "/dup", 1, 777, time(nullptr), 0, 0, 1, 1};
         wal.append(WALOp::Add, "/dup/exists.txt", r);
         wal.close();
 
@@ -199,7 +199,7 @@ static void runWalBatchReplayTests() {
         cleanup();
         auto engine = std::make_shared<SearchEngine>();
         std::vector<FileRecord> base;
-        base.push_back({"only.txt", "/nop", 1, 100, time(nullptr), 1, 1});
+        base.push_back({"only.txt", "/nop", 1, 100, time(nullptr), 0, 0, 1, 1});
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
         meta.lastEventId = 60;
@@ -229,7 +229,7 @@ static void runWalBatchReplayTests() {
         wal.open(walOnlyPath);
         for (int i = 0; i < 50; i++) {
             FileRecord r{"fresh" + std::to_string(i) + ".txt", "/fresh", 1, 200,
-                         time(nullptr), static_cast<uint64_t>(i + 1), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1};
             wal.append(WALOp::Add, "/fresh/fresh" + std::to_string(i) + ".txt", r);
         }
         wal.close();
@@ -246,7 +246,7 @@ static void runWalBatchReplayTests() {
         cleanup();
         auto engine = std::make_shared<SearchEngine>();
         std::vector<FileRecord> base;
-        base.push_back({"CaseFile.TXT", "/Case", 1, 100, time(nullptr), 1, 1});
+        base.push_back({"CaseFile.TXT", "/Case", 1, 100, time(nullptr), 0, 0, 1, 1});
         engine->loadRecords(std::move(base));
         IndexMetadata meta;
         meta.lastEventId = 70;
@@ -281,7 +281,7 @@ static void runWalBatchReplayTests() {
         wal.open(walPath);
         for (int i = 0; i < 5000; i++) {
             FileRecord r{"walperf" + std::to_string(i) + ".txt", "/perf/wal", 1, 200,
-                         time(nullptr), static_cast<uint64_t>(50000 + i), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(50000 + i), 1};
             wal.append(WALOp::Add, "/perf/wal/walperf" + std::to_string(i) + ".txt", r);
         }
         for (int i = 0; i < 2500; i++) {
@@ -289,7 +289,7 @@ static void runWalBatchReplayTests() {
         }
         for (int i = 2500; i < 5000; i++) {
             FileRecord r{"perf" + std::to_string(i) + ".txt", "/perf", 1, 888,
-                         time(nullptr), static_cast<uint64_t>(i + 1), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1};
             wal.append(WALOp::Update, "/perf/perf" + std::to_string(i) + ".txt", r);
         }
         wal.close();
@@ -331,12 +331,12 @@ static void runWalBatchReplayTests() {
         }
         for (int i = 5; i < 10; i++) {
             FileRecord r{"eq" + std::to_string(i) + ".txt", "/eq", 1, 333,
-                         time(nullptr), static_cast<uint64_t>(i + 1), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(i + 1), 1};
             wal.append(WALOp::Update, "/eq/eq" + std::to_string(i) + ".txt", r);
         }
         for (int i = 0; i < 10; i++) {
             FileRecord r{"eqnew" + std::to_string(i) + ".txt", "/eq/new", 1, 444,
-                         time(nullptr), static_cast<uint64_t>(5000 + i), 1};
+                         time(nullptr), 0, 0, static_cast<uint64_t>(5000 + i), 1};
             wal.append(WALOp::Add, "/eq/new/eqnew" + std::to_string(i) + ".txt", r);
         }
         wal.close();

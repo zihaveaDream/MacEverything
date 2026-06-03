@@ -49,6 +49,8 @@ inline void collectHighlightHints(const QueryNode& node,
             }
             break;
         case QueryNodeType::FILTER:
+            // UI commands are not highlight-worthy
+            if (node.isUICommand) break;
             if (node.filterName == "path" && !node.filterArg.empty()) {
                 HighlightHint h;
                 h.text = node.filterArg;
