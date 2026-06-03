@@ -76,6 +76,7 @@ struct ResultRow: View {
     @State private var localRenaming = false
     @State private var editingName = ""
     @State private var lastSelectTime: Date?
+    @State private var lastClickTime: Date?
     @State private var renameError: String?
     @State private var showRenameError = false
     @State private var accessDateText: String?
@@ -140,31 +141,38 @@ struct ResultRow: View {
             let fullPath = item.path + "/" + item.name
             return NSItemProvider(object: NSURL(fileURLWithPath: fullPath))
         }
-        .onTapGesture(count: 2) {
-            cancelRename()
-            onSelect(false, false)
-            if NSEvent.modifierFlags.contains(.command) {
-                revealInFinder(item)
-            } else {
-                openFile(item)
-            }
-        }
         .onTapGesture(count: 1) {
+            let now = Date()
+            let isDoubleClick = lastClickTime.map {
+                now.timeIntervalSince($0) < NSEvent.doubleClickInterval
+            } ?? false
+
+            if isDoubleClick {
+                lastClickTime = nil
+                cancelRename()
+                if NSEvent.modifierFlags.contains(.command) {
+                    revealInFinder(item)
+                } else {
+                    openFile(item)
+                }
+                return
+            }
+
+            lastClickTime = now
+
             if NSEvent.modifierFlags.contains(.command) {
                 onSelect(false, true)
-                return
-            }
-            if NSEvent.modifierFlags.contains(.shift) {
+            } else if NSEvent.modifierFlags.contains(.shift) {
                 onSelect(true, false)
-                return
-            }
-            if isSelected, let last = lastSelectTime, Date().timeIntervalSince(last) > 0.5 {
-                startRename()
             } else {
-                cancelRename()
-                onSelect(false, false)
+                if isSelected, let last = lastSelectTime, now.timeIntervalSince(last) > 0.5 {
+                    startRename()
+                } else {
+                    cancelRename()
+                    onSelect(false, false)
+                }
+                lastSelectTime = now
             }
-            lastSelectTime = Date()
         }
         .onChange(of: requestedRename) {
             if requestedRename {

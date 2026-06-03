@@ -381,17 +381,6 @@ private struct TabBarView: View {
                     .frame(width: 1, height: 18)
             }
 
-            Button(action: onAdd) {
-                Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(L10n.tr("New Tab"))
-            .accessibilityLabel(L10n.tr("New Tab"))
-
             Spacer(minLength: 0)
         }
         .frame(height: 30)
