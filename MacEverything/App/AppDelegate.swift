@@ -15,7 +15,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private var settingsSink: AnyCancellable?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        NSWindow.allowsAutomaticWindowTabbing = true
+        NSWindow.allowsAutomaticWindowTabbing = false
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -279,22 +279,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 @MainActor
 enum SearchWindowSupport {
     static let windowIdentifier = NSUserInterfaceItemIdentifier("MacEverything.searchWindow")
-    static let tabbingIdentifier = NSWindow.TabbingIdentifier("MacEverything.search")
-    private static var tabBarRequestedWindows: Set<ObjectIdentifier> = []
 
     static func isSearchWindow(_ window: NSWindow) -> Bool {
         window.identifier == windowIdentifier ||
-        window.tabbingIdentifier == tabbingIdentifier ||
         window.title == "MacEverything" ||
         window.title.hasSuffix(" - MacEverything")
     }
 
     static func configure(_ window: NSWindow, searchText: String) {
         window.identifier = windowIdentifier
-        window.tabbingIdentifier = tabbingIdentifier
-        window.tabbingMode = .preferred
+        window.tabbingMode = .disallowed
         window.title = title(for: searchText)
-        requestTabBarIfNeeded(for: window)
     }
 
     private static func title(for searchText: String) -> String {
@@ -310,18 +305,5 @@ enum SearchWindowSupport {
             ? String(compact.prefix(maxTitleKeywordLength)) + "..."
             : compact
         return "\(keyword) - MacEverything"
-    }
-
-    private static func requestTabBarIfNeeded(for window: NSWindow) {
-        let windowID = ObjectIdentifier(window)
-        guard !tabBarRequestedWindows.contains(windowID) else { return }
-        tabBarRequestedWindows.insert(windowID)
-
-        DispatchQueue.main.async {
-            guard window.isVisible else { return }
-            if window.tabGroup?.isTabBarVisible != true {
-                window.toggleTabBar(nil)
-            }
-        }
     }
 }
