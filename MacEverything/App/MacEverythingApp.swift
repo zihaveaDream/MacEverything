@@ -27,14 +27,16 @@ struct MacEverythingApp: App {
 
                 Divider()
 
-                Button(L10n.tr("New Tab")) {
+                // Keyboard shortcuts (⌘T, ⌘W) are handled by the local key
+                // monitor in TabbedSearchView — the single source of truth,
+                // scoped to its own window. Menu items are for discoverability
+                // only and must NOT carry .keyboardShortcut to avoid double-fire.
+                Button(L10n.tr("New Tab") + "\t⌘T") {
                     NotificationCenter.default.post(name: .newSearchTab, object: nil)
                 }
-                .keyboardShortcut("t", modifiers: [.command])
-                Button(L10n.tr("Close Tab")) {
+                Button(L10n.tr("Close Tab") + "\t⌘W") {
                     NotificationCenter.default.post(name: .closeSearchTab, object: nil)
                 }
-                .keyboardShortcut("w", modifiers: [.command])
 
                 Divider()
 
