@@ -10,6 +10,8 @@ maceverything-daemon
 
 # Xcode
 *.xcuserdata
+xcuserdata/
+*.xcworkspace
 DerivedData/
 
 # Index cache
@@ -36,3 +38,4 @@ docs/superpowers/
 
 # Local build logs
 error.log
+error_*
