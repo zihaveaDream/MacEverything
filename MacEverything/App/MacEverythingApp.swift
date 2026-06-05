@@ -30,10 +30,9 @@ struct MacEverythingApp: App {
                 Button(L10n.tr("New Tab") + "\t⌘T") {
                     NotificationCenter.default.post(name: .newSearchTab, object: nil)
                 }
-                Button(L10n.tr("Close Tab")) {
+                Button(L10n.tr("Close Tab") + "\t⌘W") {
                     NotificationCenter.default.post(name: .closeSearchTab, object: nil)
                 }
-                .keyboardShortcut("w", modifiers: [.command])
 
                 Divider()
 
@@ -175,6 +174,7 @@ struct TabbedSearchView: View {
     @State private var tabs: [TabItem] = [TabItem(title: L10n.tr("New Tab"))]
     @State private var selectedTabID: UUID?
     @State private var hostWindow: NSWindow?
+    @State private var lastCloseTabCommandAt = Date.distantPast
 
     var body: some View {
         VStack(spacing: 0) {
@@ -182,9 +182,6 @@ struct TabbedSearchView: View {
             // sized so it never affects layout.
             TabKeyMonitor(
                 hostWindow: $hostWindow,
-                isSingleTab: { tabs.count <= 1 },
-                onNewTab: addTab,
-                onCloseCurrentTab: closeSelectedTab,
                 onSelectIndex: selectTab(at:),
                 onCycle: cycleTab(forward:)
             )
@@ -221,9 +218,8 @@ struct TabbedSearchView: View {
         .onAppear {
             if selectedTabID == nil { selectedTabID = tabs.first?.id }
         }
-        // Menu-driven tab commands. Only the key window's container should act,
-        // so each container ignores the notification unless it hosts the key
-        // window. The local key monitor handles keyboard shortcuts directly.
+        // AppDelegate routes menu and Command+T/W events into these
+        // notifications. Only the key window's tab container should act.
         .onReceive(NotificationCenter.default.publisher(for: .newSearchTab)) { _ in
             guard isKeyWindow else { return }
             addTab()
@@ -256,6 +252,9 @@ struct TabbedSearchView: View {
     }
 
     private func closeSelectedTab() {
+        let now = Date()
+        guard now.timeIntervalSince(lastCloseTabCommandAt) > 0.15 else { return }
+        lastCloseTabCommandAt = now
         guard let selectedTabID else { return }
         closeTab(id: selectedTabID)
     }
@@ -436,23 +435,16 @@ private struct TabBarItem: View {
     }
 }
 
-/// Installs a window-scoped local key monitor for the tab shortcuts. Scoping by
-/// `event.window === hostWindow` ensures only the focused container reacts, so
-/// other open windows are never affected. The monitor runs before menu
-/// key-equivalent dispatch, so it is the single source of truth for these keys.
+/// Installs a window-scoped local key monitor for tab navigation shortcuts.
+/// Scoping by `event.window === hostWindow` ensures only the focused container
+/// reacts, so other open windows are never affected.
 private struct TabKeyMonitor: NSViewRepresentable {
     @Binding var hostWindow: NSWindow?
-    let isSingleTab: () -> Bool
-    let onNewTab: () -> Void
-    let onCloseCurrentTab: () -> Void
     let onSelectIndex: (Int) -> Void
     let onCycle: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
-            isSingleTab: isSingleTab,
-            onNewTab: onNewTab,
-            onCloseCurrentTab: onCloseCurrentTab,
             onSelectIndex: onSelectIndex,
             onCycle: onCycle
         )
@@ -468,9 +460,6 @@ private struct TabKeyMonitor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         // Keep the closures fresh so they capture current tab state.
-        context.coordinator.isSingleTab = isSingleTab
-        context.coordinator.onNewTab = onNewTab
-        context.coordinator.onCloseCurrentTab = onCloseCurrentTab
         context.coordinator.onSelectIndex = onSelectIndex
         context.coordinator.onCycle = onCycle
         if let window = nsView.window, context.coordinator.window !== window {
@@ -484,9 +473,6 @@ private struct TabKeyMonitor: NSViewRepresentable {
     }
 
     final class Coordinator {
-        var isSingleTab: () -> Bool
-        var onNewTab: () -> Void
-        var onCloseCurrentTab: () -> Void
         var onSelectIndex: (Int) -> Void
         var onCycle: (Bool) -> Void
 
@@ -494,15 +480,9 @@ private struct TabKeyMonitor: NSViewRepresentable {
         private var monitor: Any?
 
         init(
-            isSingleTab: @escaping () -> Bool,
-            onNewTab: @escaping () -> Void,
-            onCloseCurrentTab: @escaping () -> Void,
             onSelectIndex: @escaping (Int) -> Void,
             onCycle: @escaping (Bool) -> Void
         ) {
-            self.isSingleTab = isSingleTab
-            self.onNewTab = onNewTab
-            self.onCloseCurrentTab = onCloseCurrentTab
             self.onSelectIndex = onSelectIndex
             self.onCycle = onCycle
         }
@@ -549,9 +529,6 @@ private struct TabKeyMonitor: NSViewRepresentable {
             }
 
             switch chars {
-            case "t":
-                onNewTab()
-                return nil
             case "1", "2", "3", "4", "5", "6", "7", "8", "9":
                 if let n = Int(chars) {
                     onSelectIndex(n - 1)

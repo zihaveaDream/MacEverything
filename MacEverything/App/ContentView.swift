@@ -855,6 +855,32 @@ private struct QuickFilterBar: View {
                 .help(L10n.tr("Quick filters"))
 
                 Button {
+                    NotificationCenter.default.post(name: .rebuildIndex, object: nil)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(L10n.tr("Rebuild Index"))
+                            .font(.callout)
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.8))
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(L10n.tr("Rebuild Index"))
+
+                Button {
                     showPathFilter.toggle()
                 } label: {
                     Image(systemName: showExpandedPathFilter ? "folder.fill" : "folder")
