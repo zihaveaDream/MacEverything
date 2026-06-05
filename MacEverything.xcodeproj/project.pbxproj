@@ -48,6 +48,7 @@
 		A100001C /* AppLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002B; };
 		A100001D /* InstanceLock.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A200002D; };
 		A100001E /* SearchHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002E; };
+		A100003A /* SearchHistoryPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200009A; };
 		A100001F /* PagedIndexWriter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A2000030; };
 		A1000021 /* HttpServer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A2000034; };
 		A1000022 /* ServiceEngine.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A2000036; };
@@ -132,6 +133,7 @@
 		A200002C /* InstanceLock.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = InstanceLock.h; sourceTree = "<group>"; };
 		A200002D /* InstanceLock.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = InstanceLock.cpp; sourceTree = "<group>"; };
 		A200002E /* SearchHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchHistoryStore.swift; sourceTree = "<group>"; };
+		A200009A /* SearchHistoryPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchHistoryPopover.swift; sourceTree = "<group>"; };
 		D2000001 /* MCPConfigManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPConfigManager.swift; sourceTree = "<group>"; };
 		A200002F /* PagedIndexWriter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PagedIndexWriter.h; sourceTree = "<group>"; };
 		A2000030 /* PagedIndexWriter.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = PagedIndexWriter.cpp; sourceTree = "<group>"; };
@@ -315,6 +317,7 @@
 				A2000044 /* HighlightedSearchField.swift */,
 				A200002B /* AppLogger.swift */,
 				A200002E /* SearchHistoryStore.swift */,
+				A200009A /* SearchHistoryPopover.swift */,
 				D2000001 /* MCPConfigManager.swift */,
 				A2000043 /* SearchOptions.swift */,
 				A2000045 /* SearchSyntaxHelpView.swift */,
@@ -531,6 +534,7 @@
 				A100001C /* AppLogger.swift in Sources */,
 				A100001D /* InstanceLock.cpp in Sources */,
 				A100001E /* SearchHistoryStore.swift in Sources */,
+				A100003A /* SearchHistoryPopover.swift in Sources */,
 				A100001F /* PagedIndexWriter.cpp in Sources */,
 				A1000034 /* FlatIndexWriter.cpp in Sources */,
 				A1000021 /* HttpServer.cpp in Sources */,
