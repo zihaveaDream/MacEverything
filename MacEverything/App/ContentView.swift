@@ -30,6 +30,7 @@ struct ContentView: View {
     @Environment(\.tabID) private var tabID
     @State private var resultListFocused = false
     @State private var showPathFilter = false
+    @State private var showHistoryPopover = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -72,6 +73,10 @@ struct ContentView: View {
                         viewModel.deleteSelectedFile()
                     },
                     onArrowDown: {
+                        if viewModel.searchText.isEmpty {
+                            showHistoryPopover = true
+                            return true
+                        }
                         guard !viewModel.isContentSearch, !viewModel.displayItems.isEmpty else { return false }
                         resultListFocused = true
                         return true
@@ -87,6 +92,24 @@ struct ContentView: View {
                     updateTabTitle()
                 }
                 SearchOptionBadges(options: searchOptions)
+                Button {
+                    showHistoryPopover.toggle()
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 17))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.tr("Search History"))
+                .popover(isPresented: $showHistoryPopover, arrowEdge: .bottom) {
+                    SearchHistoryPopoverContent(
+                        entries: viewModel.historyStore.recentEntries(),
+                        onSelect: { query in
+                            showHistoryPopover = false
+                            viewModel.searchText = query
+                        }
+                    )
+                }
                 Button {
                     NSApp.activate(ignoringOtherApps: true)
                     GeneralSettingsWindowController.shared.showWindow()
@@ -539,6 +562,10 @@ struct ContentView: View {
     }
 
     private func handleEscape() {
+        if showHistoryPopover {
+            showHistoryPopover = false
+            return
+        }
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
             if resultListFocused {

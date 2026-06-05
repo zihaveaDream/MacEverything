@@ -338,7 +338,7 @@ class SearchViewModel: ObservableObject {
     private let bridge = MacSearchBridge.shared()
     private let service: SearchServiceModel
     private let settings = AppSettings.shared
-    private let historyStore = SearchHistoryStore()
+    let historyStore = SearchHistoryStore()
     private let searchOptions = SearchOptions.shared
     private var searchTask: Task<Void, Never>?
     private var recentTask: Task<Void, Never>?

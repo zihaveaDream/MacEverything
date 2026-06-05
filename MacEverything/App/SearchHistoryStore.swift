@@ -47,6 +47,12 @@ final class SearchHistoryStore {
         save()
     }
 
+    func recentEntries(limit: Int = 20) -> [Entry] {
+        guard AppSettings.shared.snapshot.searchHistoryEnabled else { return [] }
+        let sorted = entries.sorted { $0.lastUsed > $1.lastUsed }
+        return Array(sorted.prefix(limit))
+    }
+
     func bestMatch(for prefix: String) -> String? {
         guard AppSettings.shared.snapshot.searchHistoryEnabled else { return nil }
         guard !prefix.isEmpty else { return nil }
