@@ -193,7 +193,11 @@ uint32_t ServiceEngine::liveRecordCount() {
 
 IndexMetadata ServiceEngine::buildMetadata() {
     IndexMetadata meta;
-    meta.lastEventId = watcher_ ? watcher_->getLastEventId() : 0;
+    uint64_t eventId = watcher_ ? watcher_->getLastEventId() : 0;
+    if (eventId == 0) {
+        eventId = FileSystemWatcher::getCurrentSystemEventId();
+    }
+    meta.lastEventId = eventId;
     auto roots = effectiveScanRoots();
     std::string joinedRoots;
     for (size_t i = 0; i < roots.size(); i++) {
@@ -311,7 +315,7 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
         auto indexLoadDone = std::chrono::steady_clock::now();
         uint32_t loadedCount = engine->liveRecordCount();
 
-        if (lastEventId > 0 && loadedCount > 0) {
+        if (loadedCount > 0) {
             // Have cached index: deliver immediately, then sync in background
             auto sharedPersistence = std::shared_ptr<IndexPersistence>(std::move(persistence));
 

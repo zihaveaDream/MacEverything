@@ -137,17 +137,14 @@ void IndexPersistence::attachWAL() {
 }
 
 void IndexPersistence::flush(uint64_t lastEventId, bool force) {
-    IndexMetadata meta;
+    IndexMetadata meta = lastMetadata_;
     meta.lastEventId = lastEventId;
     flush(meta, force);
 }
 
 void IndexPersistence::flush(const IndexMetadata& metadata, bool force) {
-    // Skip logic:
-    //   - No WAL → skip.
-    //   - force=true: skip only if WAL file is header-only (no entries at all,
-    //     including stale entries from a previous session).
-    //   - Otherwise: skip if not dirty or below threshold.
+    lastMetadata_ = metadata;
+
     static constexpr size_t kWALHeaderSize = 2 * sizeof(uint32_t); // magic + version
     {
         std::lock_guard<std::mutex> lock(walMutex_);
@@ -156,8 +153,8 @@ void IndexPersistence::flush(const IndexMetadata& metadata, bool force) {
             return;
         }
         if (force) {
-            if (wal_->currentSize() <= kWALHeaderSize) {
-                LOG_INFO("IndexPersistence", "Skipping flush — WAL is empty");
+            if (wal_->currentSize() <= kWALHeaderSize && flatWriter_->exists()) {
+                LOG_INFO("IndexPersistence", "Skipping flush — WAL is empty and base file exists");
                 return;
             }
         } else {
