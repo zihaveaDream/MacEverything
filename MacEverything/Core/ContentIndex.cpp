@@ -473,7 +473,7 @@ bool ContentIndex::getFileInfo(uint32_t fileIndex, ContentFileInfo& info) const 
 
 // --- Querying ---
 
-std::vector<ContentMatch> ContentIndex::query(const std::string& keyword, uint32_t maxResults) const {
+std::vector<uint32_t> ContentIndex::queryCandidates(const std::string& keyword) const {
     if (keyword.empty()) return {};
 
     std::string lowerKey = me::toLower(keyword);
@@ -535,38 +535,20 @@ std::vector<ContentMatch> ContentIndex::query(const std::string& keyword, uint32
         return {};
     }
 
-    // Release shared lock before doing file I/O for verification
-    lock.unlock();
+    return candidates;
+}
 
-    // Verify candidates by actually reading files and generate snippets
-    // Use dispatch_apply for parallelism
+std::vector<ContentMatch> ContentIndex::query(const std::string& keyword, uint32_t maxResults) const {
+    auto candidates = queryCandidates(keyword);
+    const size_t count = maxResults ? std::min<size_t>(maxResults, candidates.size()) : candidates.size();
     std::vector<ContentMatch> results;
-    std::mutex resultMutex;
-    std::atomic<uint32_t> found{0};
-
-    unsigned numThreads = std::min(static_cast<unsigned>(candidates.size()),
-                                    std::max(1u, std::thread::hardware_concurrency()));
-    if (numThreads > 16) numThreads = 16;
-
-    // We need the SearchEngine to resolve fileIndex → path.
-    // Since we can't access SearchEngine from here, the bridge layer will need to
-    // provide path resolution. For now, store the candidates and let the bridge
-    // layer do verification + snippet generation.
-    //
-    // Actually, we return candidates as ContentMatch with empty snippets.
-    // The bridge layer fills in snippets using SearchEngine::getRecord().
-
-    for (uint32_t fileIdx : candidates) {
-        if (maxResults > 0 && found.load(std::memory_order_relaxed) >= maxResults) break;
-
+    results.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
         ContentMatch match;
-        match.fileIndex = fileIdx;
+        match.fileIndex = candidates[i];
         match.matchOffset = 0;
-        // snippet will be filled by the bridge layer which has access to file paths
         results.push_back(std::move(match));
-        found.fetch_add(1, std::memory_order_relaxed);
     }
-
     return results;
 }
 

@@ -11,6 +11,11 @@
 
 struct ScanConfig {
     std::vector<std::string> excludedPaths;
+    // Hard exclusions are never overridden by explicitly selected roots.
+    std::vector<std::string> hardExcludedPaths;
+    bool restrictToRootDevice = false;
+    unsigned maxThreads = 0;
+    const std::atomic<bool>* cancellationFlag = nullptr;
     std::vector<std::string> excludedPatterns;
     std::vector<std::string> systemAllowedPaths;
     bool includeHidden = false;
@@ -46,12 +51,16 @@ public:
 
     void scan(const std::string& rootPath);
     void scan(const std::vector<std::string>& rootPaths, const ScanConfig& config = {});
-    void cancel() { cancelled_.store(true, std::memory_order_relaxed); }
-    bool isCancelled() const { return cancelled_.load(std::memory_order_relaxed); }
+    void cancel() { cancelled_.store(true, std::memory_order_relaxed); queueCV_.notify_all(); }
+    bool isCancelled() const { return cancelled_.load(std::memory_order_relaxed) ||
+        (config_.cancellationFlag && config_.cancellationFlag->load(std::memory_order_relaxed)); }
     const Stats& getStats() const { return stats_; }
 
     // Move all per-thread results into a single flat vector. Call after scan completes.
     std::vector<FileRecord> takeResults();
+    // Read after scan() finishes. Failed directory subtrees must retain cached records.
+    const std::vector<std::string>& failedPaths() const { return failedPaths_; }
+    bool wasPathScannedSuccessfully(const std::string& path) const;
 
 private:
     std::queue<std::string> workQueue_;
@@ -63,7 +72,9 @@ private:
 
     std::unordered_set<InodeKey, InodeKeyHash> visitedDirs_;
     std::mutex dedupMutex_;
-    dev_t rootDevId_{0};  // device ID of root path — skip cross-mount directories
+    std::vector<std::pair<std::string, InodeKey>> rootIdentities_;
+    std::vector<std::string> failedPaths_;
+    std::mutex failureMutex_;
     ScanConfig config_;
 
     std::vector<std::vector<FileRecord>> threadResults_;
@@ -71,6 +82,8 @@ private:
 
     void workerThread(int threadIndex);
     void scanDirectory(const std::string& dirPath, char* buffer, int threadIndex);
+    void recordFailure(const std::string& path);
+    bool isAllowedDevice(const std::string& path, dev_t device) const;
     bool tryVisitDirectory(dev_t dev, uint64_t ino);
     bool shouldExclude(const std::string& fullPath, const std::string& name, bool isDirectory) const;
 };

@@ -29,6 +29,8 @@ struct GeneralSettingsView: View {
     @State private var mainIndexWalBytes: UInt64 = 0
     @State private var mainIndexLegacyBytes: UInt64 = 0
     @State private var mainIndexStorageBytes: UInt64 = 0
+    @State private var externalIndexStorageBytes: UInt64 = 0
+    @State private var databaseInfos: [MEIndexDatabase] = []
     @State private var contentIndexBaseBytes: UInt64 = 0
     @State private var contentIndexWalBytes: UInt64 = 0
     @State private var contentIndexStorageBytes: UInt64 = 0
@@ -275,7 +277,7 @@ struct GeneralSettingsView: View {
     private var indexFilesSection: some View {
         SettingsSection(title: L10n.tr("Index File Info")) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.tr("Filename and Path Index Files"))
+                Text(L10n.tr("This Mac") + " · " + L10n.tr("Filename and Path Index Files"))
                     .font(.subheadline)
                     .foregroundColor(.secondary)
 
@@ -285,7 +287,21 @@ struct GeneralSettingsView: View {
                 LabeledValueRow(title: L10n.tr("WAL File Size"), value: formattedBytes(mainIndexWalBytes))
                 LabeledValueRow(title: L10n.tr("Legacy Index Files"), value: formattedBytes(mainIndexLegacyBytes))
                 LabeledValueRow(title: L10n.tr("Total Disk Usage"), value: formattedBytes(mainIndexStorageBytes))
-                LabeledValueRow(title: L10n.tr("Indexed Files"), value: String(bridge.recordCount()))
+                LabeledValueRow(title: L10n.tr("Indexed Files"), value: String(databaseInfos.first(where: { $0.identifier == "local" })?.recordCount ?? 0))
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L10n.tr("External Disk Databases"))
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                LabeledValueRow(title: L10n.tr("Index File Path"), value: externalIndexDirectory.path)
+                LabeledValueRow(title: L10n.tr("Total Disk Usage"), value: formattedBytes(externalIndexStorageBytes))
+                ForEach(databaseInfos.filter { $0.identifier != "local" }, id: \.identifier) { database in
+                    LabeledValueRow(title: database.name,
+                        value: "\(database.recordCount) · " + L10n.tr(database.online ? "Online" : "Offline"))
+                }
             }
 
             Divider()
@@ -324,6 +340,16 @@ struct GeneralSettingsView: View {
             fileSize(atPath: SearchViewModel.pagesPath, fileManager: fileManager) +
             fileSize(atPath: SearchViewModel.ptablePath, fileManager: fileManager)
         mainIndexStorageBytes = mainIndexBaseBytes + mainIndexWalBytes + mainIndexLegacyBytes
+        databaseInfos = bridge.indexDatabases()
+        externalIndexStorageBytes = 0
+        if let files = fileManager.enumerator(at: externalIndexDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
+            for case let file as URL in files {
+                if let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), info.isRegularFile == true {
+                    externalIndexStorageBytes += UInt64(info.fileSize ?? 0)
+                }
+            }
+        }
 
         let baseBytes = fileSize(atPath: SearchViewModel.contentIndexPath, fileManager: fileManager)
         let walBytes = fileSize(atPath: SearchViewModel.contentWalPath, fileManager: fileManager)
@@ -331,6 +357,10 @@ struct GeneralSettingsView: View {
         contentIndexBaseBytes = baseBytes
         contentIndexWalBytes = walBytes
         contentIndexStorageBytes = baseBytes + walBytes
+    }
+
+    private var externalIndexDirectory: URL {
+        URL(fileURLWithPath: SearchViewModel.cacheDir).deletingLastPathComponent().appendingPathComponent("volumes")
     }
 
     private var bridge: MacSearchBridge {
@@ -363,6 +393,17 @@ struct GeneralSettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            BoundedIntegerControl(
+                title: L10n.tr("Recent Changes Limit"),
+                value: $settings.recentItemsLimit,
+                range: 100...10_000,
+                step: 100
+            )
+            .disabled(settings.startupDisplayMode != .recent)
+            Text(L10n.tr("Limits recent changes shown when the search is empty. Scroll to load more. Larger limits may take longer to refresh."))
+                .font(.caption)
+                .foregroundColor(.secondary)
 
             Toggle(L10n.tr("Reset quick filter when no results are found"), isOn: $settings.autoResetQuickFilterOnEmptyResults)
 

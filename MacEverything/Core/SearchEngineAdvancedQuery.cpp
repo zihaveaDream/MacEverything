@@ -1,4 +1,5 @@
 #include "SearchEngine.h"
+#include "DispatchSupport.h"
 #include "StringUtils.h"
 #include "QueryParser.h"
 #include "QueryTokenizer.h"
@@ -37,7 +38,8 @@
 namespace {
 
 /// Compare a numeric value against a filter's parsed operator and thresholds.
-static bool compareNumeric(uint64_t val, CompareOp op, uint64_t v1, uint64_t v2) {
+template <typename Number>
+static bool compareNumeric(Number val, CompareOp op, Number v1, Number v2) {
     switch (op) {
         case CompareOp::EQ:    return val == v1;
         case CompareOp::LT:    return val < v1;
@@ -266,22 +268,22 @@ static bool evalFilter(const QueryNode& node,
 
     // dm: / datemodified: — modification date filter
     if (name == "dm" || name == "datemodified") {
-        return compareNumeric(static_cast<uint64_t>(recModTime), node.op,
-                              node.numVal1, node.numVal2);
+        return compareNumeric(static_cast<int64_t>(recModTime), node.op,
+                              static_cast<int64_t>(node.numVal1), static_cast<int64_t>(node.numVal2));
     }
 
     // dc: / datecreated: — creation date (birthTime; falls back to modTime if zero)
     if (name == "dc" || name == "datecreated") {
         time_t t = recBirthTime != 0 ? recBirthTime : recModTime;
-        return compareNumeric(static_cast<uint64_t>(t), node.op,
-                              node.numVal1, node.numVal2);
+        return compareNumeric(static_cast<int64_t>(t), node.op,
+                              static_cast<int64_t>(node.numVal1), static_cast<int64_t>(node.numVal2));
     }
 
     // da: / dateaccessed: — access date (accessTime; falls back to modTime if zero)
     if (name == "da" || name == "dateaccessed") {
         time_t t = recAccessTime != 0 ? recAccessTime : recModTime;
-        return compareNumeric(static_cast<uint64_t>(t), node.op,
-                              node.numVal1, node.numVal2);
+        return compareNumeric(static_cast<int64_t>(t), node.op,
+                              static_cast<int64_t>(node.numVal1), static_cast<int64_t>(node.numVal2));
     }
 
     // Unknown filter — pass through
@@ -302,6 +304,10 @@ static bool evalTerm(const QueryNode& node,
                      std::vector<char>& pathBuf,
                      const RegexCache& regexCache) {
     if (!nameData) return false; // SoA pure-filter path — no string data available
+    if (node.caseSensitive) {
+        nameData = origNameData; nameLen = origNameLen;
+        pathData = origPathData; pathLen = origPathLen;
+    }
     switch (node.mode) {
 
     case MatchMode::SUBSTRING: {
@@ -357,7 +363,7 @@ static bool evalTerm(const QueryNode& node,
     }
 
     case MatchMode::GLOB: {
-        const auto& pattern = node.textLower;
+        const auto& pattern = node.caseSensitive ? node.text : node.textLower;
         // If pattern contains '/', match against full path; otherwise name only
         if (pattern.find('/') != std::string::npos) {
             size_t fullLen = static_cast<size_t>(pathLen) + 1 + nameLen;
@@ -395,12 +401,10 @@ static bool evalTerm(const QueryNode& node,
     }
 
     case MatchMode::WHOLEWORD: {
-        const auto& lower = node.textLower;
-        // Check in lowercase name
-        std::string name(nameData, nameLen);
-        for (size_t i = 0; i + lower.size() <= name.size(); ++i) {
-            if (memcmp(name.data() + i, lower.data(), lower.size()) == 0) {
-                if (isWholeWordMatch(name.data(), name.size(), i, lower.size()))
+        const auto& lower = node.caseSensitive ? node.text : node.textLower;
+        for (size_t i = 0; i + lower.size() <= nameLen; ++i) {
+            if (memcmp(nameData + i, lower.data(), lower.size()) == 0) {
+                if (isWholeWordMatch(nameData, nameLen, i, lower.size()))
                     return true;
             }
         }
@@ -408,7 +412,7 @@ static bool evalTerm(const QueryNode& node,
     }
 
     case MatchMode::WHOLEFILENAME: {
-        const auto& lower = node.textLower;
+        const auto& lower = node.caseSensitive ? node.text : node.textLower;
         // Entire filename must match
         if (nameLen == lower.size() &&
             memcmp(nameData, lower.data(), nameLen) == 0)
@@ -1025,7 +1029,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
             auto* ptcPtr = perThreadCaches.data();
             const auto& sTerm = scoringTerm;
 
-            dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_queue_t queue = searchDispatchQueue();
             dispatch_apply(numThreads, queue, ^(size_t t) {
                 size_t start = t * chunkSize;
                 size_t end = std::min(start + chunkSize, candidateCount);
@@ -1173,7 +1177,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
         auto* ptcPtr = perThreadCaches.data();
         const auto& sTerm = scoringTerm;
 
-        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_t queue = searchDispatchQueue();
         dispatch_apply(numThreads, queue, ^(size_t t) {
             size_t start = t * chunkSize;
             size_t end = std::min(start + chunkSize, totalSize);

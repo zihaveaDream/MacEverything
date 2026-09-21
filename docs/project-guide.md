@@ -1,5 +1,7 @@
 # MacEverything 项目说明文档
 
+> 本文保留早期实现的详细说明。当前多磁盘架构、v6 持久化、全文验证流程和开发约束请优先阅读[当前项目文档](architecture-current.md)。本轮问题、修复和实际验证见[优化检查](optimization/2026-09-05-project-review.md)、[工作日志](optimization/work-log.md)、[验证记录](optimization/validation.md)。下文历史性能数字不代表本轮测试结果。
+
 > 从零开始理解 MacEverything 的完整指南
 
 ## 目录

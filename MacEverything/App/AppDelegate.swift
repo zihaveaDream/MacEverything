@@ -13,6 +13,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private(set) var activeSearchWindow: NSWindow?
     private var auxiliarySearchWindows: [NSWindow] = []
     private var settingsSink: AnyCancellable?
+    private var tabShortcutMonitor: Any?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
@@ -40,7 +41,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         }
         hotkeyManager = HotkeyManager()
         hotkeyManager?.register()
+        installTabShortcutMonitor()
         setupStatusBar()
+        DispatchQueue.main.async { [weak self] in
+            self?.redirectCloseWindowMenuItems()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        redirectCloseWindowMenuItems()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -132,6 +141,68 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         return image
     }
 
+    // MARK: - Search Tab Shortcuts
+
+    private func installTabShortcutMonitor() {
+        guard tabShortcutMonitor == nil else { return }
+        tabShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleTabShortcut(event) ?? event
+        }
+    }
+
+    private func handleTabShortcut(_ event: NSEvent) -> NSEvent? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags == .command,
+              let chars = event.charactersIgnoringModifiers?.lowercased(),
+              chars == "t" || chars == "w" else {
+            return event
+        }
+
+        let targetWindow = event.window ?? NSApp.keyWindow ?? NSApp.mainWindow
+        guard let targetWindow,
+              SearchWindowSupport.isSearchWindow(targetWindow),
+              targetWindow.isKeyWindow else {
+            return event
+        }
+
+        activeSearchWindow = targetWindow
+        NotificationCenter.default.post(
+            name: chars == "t" ? .newSearchTab : .closeSearchTab,
+            object: nil
+        )
+        return nil
+    }
+
+    private func redirectCloseWindowMenuItems() {
+        guard let mainMenu = NSApp.mainMenu else { return }
+        redirectCloseWindowMenuItems(in: mainMenu)
+    }
+
+    private func redirectCloseWindowMenuItems(in menu: NSMenu) {
+        for item in menu.items {
+            if item.keyEquivalent.lowercased() == "w" {
+                let flags = item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
+                if flags == .command {
+                    item.target = self
+                    item.action = #selector(handleCommandWMenuItem(_:))
+                }
+            }
+            if let submenu = item.submenu {
+                redirectCloseWindowMenuItems(in: submenu)
+            }
+        }
+    }
+
+    @objc private func handleCommandWMenuItem(_ sender: NSMenuItem) {
+        guard let keyWindow = NSApp.keyWindow else { return }
+        if SearchWindowSupport.isSearchWindow(keyWindow) {
+            activeSearchWindow = keyWindow
+            NotificationCenter.default.post(name: .closeSearchTab, object: nil)
+        } else {
+            keyWindow.performClose(sender)
+        }
+    }
+
     // MARK: - NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -184,6 +255,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         if activeSearchWindow === window {
             activeSearchWindow = frontmostSearchWindow()
         }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if SearchWindowSupport.isSearchWindow(sender) {
+            activeSearchWindow = sender
+            return false
+        }
+        return true
     }
 
     @objc private func rebuildIndex() {
@@ -279,9 +358,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 @MainActor
 enum SearchWindowSupport {
     static let windowIdentifier = NSUserInterfaceItemIdentifier("MacEverything.searchWindow")
+    private static let centeredTitleIdentifier = NSUserInterfaceItemIdentifier("MacEverything.centeredTitle")
+    static let appTitle: String = {
+        guard let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !version.isEmpty else {
+            return "MacEverything"
+        }
+        return "MacEverything v\(version)"
+    }()
 
     static func isSearchWindow(_ window: NSWindow) -> Bool {
         window.identifier == windowIdentifier ||
+        window.title == appTitle ||
+        window.title.hasSuffix(" - \(appTitle)") ||
         window.title == "MacEverything" ||
         window.title.hasSuffix(" - MacEverything")
     }
@@ -289,7 +378,44 @@ enum SearchWindowSupport {
     static func configure(_ window: NSWindow, searchText: String) {
         window.identifier = windowIdentifier
         window.tabbingMode = .disallowed
+        window.styleMask.insert(.closable)
+        window.standardWindowButton(.closeButton)?.isHidden = false
+        window.standardWindowButton(.closeButton)?.isEnabled = true
+        window.titleVisibility = .hidden
         window.title = title(for: searchText)
+        if let appDelegate = NSApp.delegate as? AppDelegate {
+            window.delegate = appDelegate
+        }
+        installCenteredTitle(in: window)
+    }
+
+    private static func installCenteredTitle(in window: NSWindow) {
+        guard let titlebarView = window.standardWindowButton(.closeButton)?.superview else {
+            DispatchQueue.main.async {
+                installCenteredTitle(in: window)
+            }
+            return
+        }
+
+        if let existing = titlebarView.subviews.first(where: { $0.identifier == centeredTitleIdentifier }) as? NSTextField {
+            existing.stringValue = appTitle
+            return
+        }
+
+        let label = NSTextField(labelWithString: appTitle)
+        label.identifier = centeredTitleIdentifier
+        label.alignment = .center
+        label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        titlebarView.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: titlebarView.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: titlebarView.centerYAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualTo: titlebarView.widthAnchor, multiplier: 0.5)
+        ])
     }
 
     private static func title(for searchText: String) -> String {
@@ -298,12 +424,12 @@ enum SearchWindowSupport {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !compact.isEmpty else { return "MacEverything" }
+        guard !compact.isEmpty else { return appTitle }
 
         let maxTitleKeywordLength = 18
         let keyword = compact.count > maxTitleKeywordLength
             ? String(compact.prefix(maxTitleKeywordLength)) + "..."
             : compact
-        return "\(keyword) - MacEverything"
+        return "\(keyword) - \(appTitle)"
     }
 }

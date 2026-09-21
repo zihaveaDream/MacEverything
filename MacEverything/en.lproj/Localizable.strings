@@ -355,3 +355,88 @@
 "New Tab" = "New Tab";
 "Close Tab" = "Close Tab";
 "Tab %d" = "Tab %d";
+"Search database" = "Search database";
+"All databases" = "All databases";
+"This Mac" = "This Mac";
+"Online" = "Online";
+"Offline" = "Offline";
+"%@ · Offline" = "%@ · Offline";
+"%@ · %d items · %@" = "%@ · %d items · %@";
+"Offline disks remain searchable" = "Offline disks remain searchable";
+"Content search: This Mac" = "Content search: This Mac";
+"This disk supports filename search" = "This disk supports filename search";
+"Content search is available in the This Mac database. Remove infile: to search this disk's saved filenames." = "Content search is available in the This Mac database. Remove infile: to search this disk's saved filenames.";
+"Disk is offline" = "Disk is offline";
+"Connect %@ and refresh the search to open or change its files. Its saved index is still searchable." = "Connect %@ and refresh the search to open or change its files. Its saved index is still searchable.";
+"OK" = "OK";
+
+"Legacy index" = "Legacy index";
+
+"External Disk Databases" = "External Disk Databases";
+
+// Search reliability and interaction improvements
+"0 – 10 KB" = "0 – 10 KB";
+"1 MB – 16 MB" = "1 MB – 16 MB";
+"10 KB – 100 KB" = "10 KB – 100 KB";
+"100 KB – 1 MB" = "100 KB – 1 MB";
+"16 MB – 128 MB" = "16 MB – 128 MB";
+"> 128 MB" = "> 128 MB";
+"Accent Color" = "Accent Color";
+"Appearance" = "Appearance";
+"Clear filters" = "Clear filters";
+"Clear search" = "Clear search";
+"Close Other Tabs" = "Close Other Tabs";
+"Close Tabs to the Right" = "Close Tabs to the Right";
+"Content result limit reached; narrow your search." = "Content result limit reached; narrow your search.";
+"Could not move %d files to Trash" = "Could not move %d files to Trash";
+"Could not open Terminal" = "Could not open Terminal";
+"Could not open file" = "Could not open file";
+"Define custom search shortcuts. For example, \"mycode\" → \"ext:swift;py;go\" lets you type mycode: to search those extensions." = "Define custom search shortcuts. For example, \"mycode\" → \"ext:swift;py;go\" lets you type mycode: to search those extensions.";
+"Enable content indexing in Settings to search file contents." = "Enable content indexing in Settings to search file contents.";
+"Expansion (e.g., ext:swift;py;go)" = "Expansion (e.g., ext:swift;py;go)";
+"Find in Results" = "Find in Results";
+"Find in results..." = "Find in results...";
+"Match Filename Only" = "Match Filename Only";
+"No search history" = "No search history";
+"Off" = "Off";
+"On" = "On";
+"Press Return to search" = "Press Return to search";
+"Preview Panel" = "Preview Panel";
+"Result Font Size" = "Result Font Size";
+"Result limit reached (%d)" = "Result limit reached (%d)";
+"Search History" = "Search History";
+"Search Macros" = "Search Macros";
+"Searching..." = "Searching...";
+"The file may have moved or access may be restricted." = "The file may have moved or access may be restricted.";
+"Try another term, or clear active filters." = "Try another term, or clear active filters.";
+
+"Some protected folders are inaccessible. If Full Disk Access is enabled, quit and reopen MacEverything." = "Some protected folders are inaccessible. If Full Disk Access is enabled, quit and reopen MacEverything.";
+"Check again" = "Check again";
+"Offline = disconnected; saved filenames remain searchable" = "Offline = disconnected; saved filenames remain searchable";
+"Database details" = "Database details";
+"Manage Databases" = "Manage Databases";
+"Only disconnected databases can be deleted. Eject a mounted disk first." = "Only disconnected databases can be deleted. Eject a mounted disk first.";
+"Eject this disk before deleting its database." = "Eject this disk before deleting its database.";
+"Delete Database" = "Delete Database";
+"Delete “%@” Database?" = "Delete “%@” Database?";
+"This permanently removes the saved filename index. It does not delete files from the disk." = "This permanently removes the saved filename index. It does not delete files from the disk.";
+"Could Not Delete Database" = "Could Not Delete Database";
+"The database may have reconnected or is still synchronizing. Eject the disk and try again." = "The database may have reconnected or is still synchronizing. Eject the disk and try again.";
+"Available" = "Available";
+"Mounted" = "Mounted";
+"Disconnected (saved index)" = "Disconnected (saved index)";
+"Local index" = "Local index";
+"Disk index" = "Disk index";
+"Disk image" = "Disk image";
+"%@ · %@ · %d items · %@" = "%@ · %@ · %d items · %@";
+"Each physical disk has its own saved file index. Mounted disk images such as DMG installers are ignored and do not create databases. Different disk IDs remain separate even when their names match." = "Each physical disk has its own saved file index. Mounted disk images such as DMG installers are ignored and do not create databases. Different disk IDs remain separate even when their names match.";
+"Mounted means the disk is connected. Disconnected means only its saved index is available; reconnect it to open files. Item counts include files and folders." = "Mounted means the disk is connected. Disconnected means only its saved index is available; reconnect it to open files. Item counts include files and folders.";
+"Last mount location: %@" = "Last mount location: %@";
+"Image file: %@" = "Image file: %@";
+"Image source was not recorded; the name alone does not identify the disk type." = "Image source was not recorded; the name alone does not identify the disk type.";
+"Disk ID: %@" = "Disk ID: %@";
+
+
+"Recent Changes Limit" = "Recent Changes Limit";
+"Limits recent changes shown when the search is empty. Scroll to load more. Larger limits may take longer to refresh." = "Limits recent changes shown when the search is empty. Scroll to load more. Larger limits may take longer to refresh.";
+"Recent changes: showing %d of %d items" = "Recent changes: showing %d of %d items";

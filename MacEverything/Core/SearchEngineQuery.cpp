@@ -465,8 +465,12 @@ SearchEngine::acquireSessionGeneration(uint64_t sessionId) const {
         return {dummy, 0};
     }
     std::lock_guard<std::mutex> lock(sessionGenMutex_);
-    auto& ptr = sessionGenerations_[sessionId];
-    if (!ptr) ptr = std::make_shared<std::atomic<uint64_t>>(0);
+    if (sessionGenerations_.size() > 256) {
+        std::erase_if(sessionGenerations_, [](const auto& entry) { return entry.second.expired(); });
+    }
+    auto& slot = sessionGenerations_[sessionId];
+    auto ptr = slot.lock();
+    if (!ptr) { ptr = std::make_shared<std::atomic<uint64_t>>(0); slot = ptr; }
     uint64_t gen = ptr->fetch_add(1, std::memory_order_relaxed) + 1;
     return {ptr, gen};
 }
@@ -476,6 +480,6 @@ void SearchEngine::cancelSession(uint64_t sessionId) const {
     std::lock_guard<std::mutex> lock(sessionGenMutex_);
     auto it = sessionGenerations_.find(sessionId);
     if (it != sessionGenerations_.end()) {
-        it->second->fetch_add(1, std::memory_order_relaxed);
+        if (auto counter = it->second.lock()) counter->fetch_add(1, std::memory_order_relaxed);
     }
 }

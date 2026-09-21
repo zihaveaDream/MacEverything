@@ -328,7 +328,7 @@ public:
     uint64_t compactionGeneration() const { return compactionGen_.load(std::memory_order_relaxed); }
 
     /// Return indices of the most recently modified live records, sorted by modTime descending.
-    /// Accesses recentCache_ directly under the lock to avoid per-record copy overhead.
+    /// Uses the small recent cache when possible, otherwise a bounded top-K heap.
     std::vector<uint32_t> recentIndices(uint32_t count) const;
 
     /// Look up the record index for a given full path. Returns UINT32_MAX if not found.
@@ -596,8 +596,8 @@ private:
     uint32_t phase2StartRecordCount_{0};
 
     // Per-session query generation for cancellation.
-    // Key: sessionId (0 = no cancellation). Value: shared atomic counter.
-    mutable std::unordered_map<uint64_t, std::shared_ptr<std::atomic<uint64_t>>> sessionGenerations_;
+    // Only running queries retain counters. Prune expired session IDs in batches.
+    mutable std::unordered_map<uint64_t, std::weak_ptr<std::atomic<uint64_t>>> sessionGenerations_;
     mutable std::mutex sessionGenMutex_;  // protects sessionGenerations_ map only
 
     // Recent files cache: top-K records by modTime, maintained incrementally

@@ -50,9 +50,10 @@ public:
 
     // --- Querying ---
 
-    /// Search for files containing the keyword. Returns matches with snippets.
-    /// Uses trigram intersection for keywords >= 3 chars, brute-force for shorter.
+    /// Trigram candidates only; callers must verify content before displaying.
+    /// Keywords shorter than three UTF-8 bytes return no candidates.
     std::vector<ContentMatch> query(const std::string& keyword, uint32_t maxResults = 100) const;
+    std::vector<uint32_t> queryCandidates(const std::string& keyword) const;
 
     // --- Configuration ---
 

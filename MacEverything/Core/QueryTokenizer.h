@@ -39,7 +39,7 @@ public:
             char c = input[i];
 
             // Skip whitespace
-            if (c == ' ' || c == '\t') {
+            if (std::isspace(static_cast<unsigned char>(c))) {
                 i++;
                 continue;
             }
@@ -68,13 +68,7 @@ public:
 
             // Quoted string
             if (c == '"') {
-                i++; // skip opening quote
-                std::string text;
-                while (i < len && input[i] != '"') {
-                    text += input[i];
-                    i++;
-                }
-                if (i < len) i++; // skip closing quote
+                auto text = readQuoted(input, i);
                 tokens.push_back({TokenType::QUOTED, text});
                 continue;
             }
@@ -85,7 +79,7 @@ public:
             size_t wordStart = i;
             while (i < len) {
                 char ch = input[i];
-                if (ch == ' ' || ch == '\t' || ch == '|' || ch == '!'
+                if (std::isspace(static_cast<unsigned char>(ch)) || ch == '|' || ch == '!'
                     || ch == '<' || ch == '>' || ch == '"') {
                     break;
                 }
@@ -107,19 +101,41 @@ public:
                         i = argStart;
                         std::string arg;
 
-                        if (lowerName == "regex") {
+                        if (i < len && input[i] == '"') {
+                            arg = readQuoted(input, i);
+                        } else if (lowerName == "regex") {
                             arg = input.substr(argStart);
                             i = len;
+                        } else if ((lowerName == "case" || lowerName == "nocase")
+                                   && me::toLower(input.substr(argStart, 6)) == "regex:") {
+                            i += 6;
+                            arg = "regex:";
+                            if (i < len && input[i] == '"') arg += readQuoted(input, i);
+                            else { arg += input.substr(i); i = len; }
                         } else {
                             while (i < len) {
                                 char ch = input[i];
-                                if (ch == ' ' || ch == '\t' || ch == '|' || ch == '!'
+                                if (std::isspace(static_cast<unsigned char>(ch)) || ch == '|' || ch == '!'
                                     || ch == '"') {
                                     break;
+                                }
+                                // Angle brackets delimit groups except a leading
+                                // comparison operator in a numeric/date filter.
+                                if (ch == '<' || ch == '>') {
+                                    const bool comparison = lowerName == "size" || lowerName == "len"
+                                        || lowerName == "depth" || lowerName == "dm" || lowerName == "dc"
+                                        || lowerName == "da" || lowerName == "datemodified"
+                                        || lowerName == "datecreated" || lowerName == "dateaccessed";
+                                    if (!arg.empty() || !comparison) break;
                                 }
                                 arg += ch;
                                 i++;
                             }
+                        }
+                        // Chained modifiers may prefix a quoted argument:
+                        // case:regex:"^Report.*" or case:wfn:"My Report.txt".
+                        if (i < len && input[i] == '"' && !arg.empty() && arg.back() == ':') {
+                            arg += readQuoted(input, i);
                         }
                         Token t;
                         t.type = TokenType::FILTER;
@@ -166,6 +182,17 @@ public:
     }
 
 private:
+    static std::string readQuoted(const std::string& input, size_t& position) {
+        ++position;
+        std::string value;
+        while (position < input.size() && input[position] != '"') {
+            if (input[position] == '\\' && position + 1 < input.size()
+                && (input[position + 1] == '"' || input[position + 1] == '\\')) ++position;
+            value += input[position++];
+        }
+        if (position < input.size()) ++position;
+        return value;
+    }
     static bool isKnownFilter(const std::string& name) {
         static const std::unordered_set<std::string> filters = {
             // Phase 2 filters

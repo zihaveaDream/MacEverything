@@ -84,12 +84,12 @@
 
 | 过滤器 | 说明 | 示例 |
 |--------|------|------|
-| `ext:` | 文件扩展名 | `ext:swift,h` |
-| `size:` | 文件大小 | `size:>1mb`, `size:100kb-5mb` |
+| `ext:` | 文件扩展名 | `ext:swift;h` |
+| `size:` | 文件大小 | `size:>1mb`, `size:100kb..5mb` |
 | `type:` | 文件/目录 | `type:folder` |
 | `path:` | 路径包含 | `path:Downloads` |
 | `nopath:` | 路径排除 | `nopath:node_modules` |
-| `parent:` | 直接父目录 | `parent:src` |
+| `parent:` | 直接父目录 | `parent:/Users/me/src` |
 | `depth:` | 目录深度 | `depth:<3` |
 | `dm:` | 修改日期 | `dm:today`, `dm:>2024-01-01` |
 | `dc:` | 创建日期 | `dc:thisweek` |
@@ -352,6 +352,8 @@ MacEverything/
 
 ## 参与贡献
 
+项目开发资料：[当前架构与功能](docs/architecture-current.md) · [全面检查与优化](docs/optimization/2026-09-05-project-review.md) · [详细工作日志](docs/optimization/work-log.md) · [验证与验收](docs/optimization/validation.md)。Ubuntu 可使用 `make test-portable` 验证可移植逻辑；原生应用和 FSEvents 仍需 macOS 验收。
+
 欢迎贡献代码！请遵循以下流程：
 
 1. Fork 本仓库
@@ -369,3 +371,7 @@ MacEverything/
 <p align="center">
   <b>如果 MacEverything 让你找文件更快了，请给一颗 Star 支持！</b>
 </p>
+
+### 外接硬盘与离线索引
+
+搜索页面默认检索所有数据库，可切换到本机或单个硬盘。每块物理磁盘使用独立持久索引，拔出后仍可检索文件名与路径；重新连接时优先通过文件系统事件增量同步。DMG、ISO 等已挂载磁盘镜像属于临时介质，不会创建独立数据库（镜像文件本身仍可在本机索引中搜索）。点击搜索页的“管理数据库”可快速删除不再需要的已断开数据库（已挂载磁盘须先推出），只删除索引、不删除磁盘文件。数据库保存于 `~/Library/Application Support/com.maceverything.app/`，升级时保留旧索引备份。详见[按磁盘保留索引与增量同步](docs/changelog/150-persistent-volume-indexes.md)。

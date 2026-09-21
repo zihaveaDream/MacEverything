@@ -333,6 +333,15 @@ static void testV6Phase2Completion() {
     // Phase 2 should be pending after v6 load
     check(engine2->isPhase2Pending(), "V6-6: isPhase2Pending==true after load");
 
+    // Recent results are launch-critical and must not wait for Phase 2.
+    auto recent = engine2->recentIndices(3);
+    check(recent.size() == 3 && engine2->getRecord(recent[0]).name == "phase499.cpp",
+          "V6-6: recent cache is ready immediately after Phase 1 load");
+    engine2->removeByPath("/src/module9/phase499.cpp");
+    recent = engine2->recentIndices(1);
+    check(recent.size() == 1 && engine2->getRecord(recent[0]).name == "phase498.cpp",
+          "V6-6: recent cache tracks startup mutations before Phase 2");
+
     // Queries should still work (linear scan fallback)
     auto results = engine2->query("phase100.cpp", 5, false); // useTrigram=false
     bool found = false;
@@ -345,6 +354,9 @@ static void testV6Phase2Completion() {
     // Complete Phase 2
     engine2->completePhase2();
     check(!engine2->isPhase2Pending(), "V6-6: isPhase2Pending==false after completePhase2");
+    recent = engine2->recentIndices(1);
+    check(recent.size() == 1 && engine2->getRecord(recent[0]).name == "phase498.cpp",
+          "V6-6: Phase 2 does not resurrect deleted recent entries");
 
     // Now trigram search should work
     results = engine2->query("phase200.cpp", 5, true); // useTrigram=true

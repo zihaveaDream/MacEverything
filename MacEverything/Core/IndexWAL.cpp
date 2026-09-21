@@ -170,15 +170,19 @@ bool IndexWAL::append(WALOp op, const std::string& fullPath, const FileRecord& r
 
     currentSize_ += buf.size() + sizeof(uint32_t);
 
-    fflush(file_);
     entryCount_++;
     unflushedCount_++;
     dirty_.store(true, std::memory_order_relaxed);
 
-    // Batch fsync: only fsync every syncInterval_ entries
-    if (syncInterval_ > 0 && unflushedCount_ >= syncInterval_) {
-        fsync(fileno(file_));
-        unflushedCount_ = 0;
+    if (!bufferedWrites_) {
+        if (fflush(file_) != 0) {
+            LOG_ERROR("IndexWAL", "fflush failed for " << path_);
+        }
+        // Batch fsync: only fsync every syncInterval_ entries.
+        if (syncInterval_ > 0 && unflushedCount_ >= syncInterval_) {
+            if (fsync(fileno(file_)) == 0) unflushedCount_ = 0;
+            else LOG_ERROR("IndexWAL", "fsync failed for " << path_);
+        }
     }
 
     return true;
@@ -253,17 +257,39 @@ std::vector<WALEntry> IndexWAL::readAll(const std::string& walPath) {
 void IndexWAL::sync() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_ && unflushedCount_ > 0) {
-        fsync(fileno(file_));
-        unflushedCount_ = 0;
+        if (fflush(file_) != 0) {
+            LOG_ERROR("IndexWAL", "fflush failed for " << path_);
+            return;
+        }
+        if (fsync(fileno(file_)) == 0) unflushedCount_ = 0;
+        else LOG_ERROR("IndexWAL", "fsync failed for " << path_);
     }
+}
+
+void IndexWAL::setBufferedWrites(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (bufferedWrites_ == enabled) return;
+    if (!enabled && file_ && unflushedCount_ > 0) {
+        if (fflush(file_) != 0) {
+            LOG_ERROR("IndexWAL", "fflush failed while ending buffered writes for " << path_);
+        } else if (fsync(fileno(file_)) == 0) {
+            unflushedCount_ = 0;
+        } else {
+            LOG_ERROR("IndexWAL", "fsync failed while ending buffered writes for " << path_);
+        }
+    }
+    bufferedWrites_ = enabled;
 }
 
 void IndexWAL::close() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_) {
         if (unflushedCount_ > 0) {
-            fsync(fileno(file_));
-            unflushedCount_ = 0;
+            if (fflush(file_) == 0 && fsync(fileno(file_)) == 0) {
+                unflushedCount_ = 0;
+            } else {
+                LOG_ERROR("IndexWAL", "Unable to sync pending data while closing " << path_);
+            }
         }
         fclose(file_);
         file_ = nullptr;
@@ -279,6 +305,8 @@ void IndexWAL::closeAndDelete() {
     if (!path_.empty()) {
         remove(path_.c_str());
     }
+    unflushedCount_ = 0;
+    bufferedWrites_ = false;
 }
 
 void IndexWAL::updatePath(const std::string& newPath) {

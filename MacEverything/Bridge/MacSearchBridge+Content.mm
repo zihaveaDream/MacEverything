@@ -1,82 +1,41 @@
 #import "MacSearchBridge_Internal.h"
 #import "MacSearchBridge+Content.h"
 #include "Logger.h"
+#include "ContentSearch.h"
 
 @implementation MacSearchBridge (Content)
 
 - (NSArray<MEContentResult *> *)queryContent:(NSString *)keyword maxResults:(uint32_t)maxResults {
-    auto queryStart = std::chrono::steady_clock::now();
+    return [self queryContent:keyword maxResults:maxResults roots:@[] excludedPaths:@[] sessionId:0];
+}
+
+- (NSArray<MEContentResult *> *)queryContent:(NSString *)keyword
+                                maxResults:(uint32_t)maxResults
+                                     roots:(NSArray<NSString *> *)roots
+                             excludedPaths:(NSArray<NSString *> *)excludedPaths
+                                 sessionId:(uint64_t)sessionId {
     auto engine = _serviceEngine->safeEngine();
     auto contentIndex = _serviceEngine->safeContentIndex();
-    if (!engine || !contentIndex) return @[];
-
-    std::string key([keyword UTF8String]);
-    if (key.empty()) return @[];
-
-    auto matches = contentIndex->query(key, maxResults);
-    if (matches.empty()) return @[];
-
-    // Pre-resolve file paths
-    struct CandidateInfo {
-        uint32_t fileIndex;
-        std::string name;
-        std::string fullPath;
-        uint8_t fileType;
-    };
-    std::vector<CandidateInfo> candidates;
-    candidates.reserve(matches.size());
-    for (const auto& match : matches) {
-        auto record = engine->getRecord(match.fileIndex);
-        if (record.type == 0) continue;
-        CandidateInfo info;
-        info.fileIndex = match.fileIndex;
-        info.name = std::move(record.name);
-        info.fullPath = SearchEngine::makeFullPath(record.path, info.name);
-        info.fileType = record.type;
-        candidates.push_back(std::move(info));
-    }
-
-    if (candidates.empty()) return @[];
-
-    // Parallel snippet generation
-    struct SnippetResult {
-        std::string snippet;
-        uint32_t offset = 0;
-        bool valid = false;
-    };
-    __block std::vector<SnippetResult> snippetResults(candidates.size());
-
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    dispatch_apply(candidates.size(), queue, ^(size_t i) {
-        uint32_t offset = 0;
-        std::string snippet = ContentIndex::generateSnippet(candidates[i].fullPath, key, offset);
-        if (!snippet.empty()) {
-            snippetResults[i].snippet = std::move(snippet);
-            snippetResults[i].offset = offset;
-            snippetResults[i].valid = true;
+    if (!engine || !contentIndex || !keyword.UTF8String) return @[];
+    auto paths = [](NSArray<NSString *> *values) {
+        std::vector<std::string> result;
+        for (NSString *value in values) {
+            const char* path = value.UTF8String;
+            if (path && path[0] == '/') result.emplace_back(path);
         }
-    });
-
-    NSMutableArray<MEContentResult *> *results = [NSMutableArray arrayWithCapacity:candidates.size()];
-    for (size_t i = 0; i < candidates.size(); i++) {
-        if (!snippetResults[i].valid) continue;
-        NSString *nsFileName = [NSString stringWithUTF8String:candidates[i].name.c_str()];
-        NSString *nsFilePath = [NSString stringWithUTF8String:candidates[i].fullPath.c_str()];
-        NSString *nsSnippet = [NSString stringWithUTF8String:snippetResults[i].snippet.c_str()];
-        if (!nsFileName || !nsFilePath || !nsSnippet) continue;
-        [results addObject:[[MEContentResult alloc]
-            initWithFileName:nsFileName
-                    filePath:nsFilePath
-                     snippet:nsSnippet
-                 matchOffset:snippetResults[i].offset
-                    fileType:candidates[i].fileType]];
+        return result;
+    };
+    auto matches = searchFileContents(*engine, *contentIndex, keyword.UTF8String,
+        maxResults, paths(roots), paths(excludedPaths), sessionId);
+    NSMutableArray<MEContentResult *> *results = [NSMutableArray arrayWithCapacity:matches.size()];
+    for (const auto& match : matches) {
+        NSString *name = [NSString stringWithUTF8String:match.fileName.c_str()];
+        NSString *path = [NSString stringWithUTF8String:match.filePath.c_str()];
+        NSString *snippet = [NSString stringWithUTF8String:match.snippet.c_str()];
+        if (!name || !path || !snippet) continue;
+        [results addObject:[[MEContentResult alloc] initWithFileName:name filePath:path
+            snippet:snippet matchOffset:match.matchOffset fileType:match.fileType]];
     }
-
-    auto queryElapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - queryStart).count();
-    if (queryElapsed > 0.1) {
-        LOG_INFO("Bridge", "queryContent(\"" << key << "\") returned " << (uint32_t)results.count << " results in " << queryElapsed << "s");
-    }
-
     return results;
 }
 

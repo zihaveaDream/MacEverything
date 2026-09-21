@@ -31,9 +31,18 @@ public:
     /// Returns the lastEventId from the base file (0 if no file or v1 format).
     uint64_t load();
     uint64_t load(const std::string& expectedConfigSignature);
+    bool needsReconciliation() const { return needsReconciliation_; }
+    IndexMetadata loadedMetadata() const {
+        std::lock_guard<std::recursive_mutex> lock(flushMutex_);
+        return lastMetadata_;
+    }
 
     /// Start logging mutations to WAL.
     void attachWAL();
+
+    /// Suppress per-entry stdio flushes during a bounded startup sync. Disabling
+    /// the mode flushes and fsyncs pending mutations.
+    void setBufferedWALWrites(bool enabled);
 
     /// Minimum WAL entry count before flush proceeds (unless forced).
     static constexpr uint64_t kCompactThreshold = 100;
@@ -58,12 +67,21 @@ public:
 
     /// Start a GCD timer that flushes with adaptive interval.
     void startAutoCompaction(double intervalSec, std::shared_ptr<FileSystemWatcher> watcher);
+    void setMetadataProvider(std::function<IndexMetadata()> provider) {
+        std::lock_guard<std::recursive_mutex> lock(flushMutex_);
+        metadataProvider_ = std::move(provider);
+    }
 
     /// Stop auto-compaction and wait for in-flight work to finish.
     void stopAutoCompactionAndWait();
 
     const std::string& basePath() const { return basePath_; }
     const std::string& walPath() const { return walPath_; }
+    // Recovery may continue appending to .new until its snapshot can be committed.
+    std::string activeWALPath() const {
+        std::lock_guard<std::recursive_mutex> lock(flushMutex_);
+        return activeWALPath_.empty() ? walPath_ : activeWALPath_;
+    }
 
     // Adaptive interval constants
     static constexpr double kBaseIntervalSec = 300.0;
@@ -83,11 +101,20 @@ private:
     std::string basePath_;   // legacy v3 path (index.bin)
     std::string v6Path_;
     std::string walPath_;
+    std::string activeWALPath_;
+    bool contentRemapPending_ = false;
     dispatch_source_t timer_ = nullptr;
     dispatch_queue_t  timerQueue_ = nullptr;
     double currentIntervalSec_ = 0;
     mutable std::mutex walMutex_;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    IndexMetadata lastMetadata_;
+    bool needsReconciliation_ = false;
+    mutable std::recursive_mutex flushMutex_;
+    std::function<IndexMetadata()> metadataProvider_;
+
+    bool prepareSnapshotWAL(std::shared_ptr<IndexWAL>& previous);
+    bool finishSnapshotWAL(const IndexMetadata& metadata, std::shared_ptr<IndexWAL> previous);
 
     /// Compute the next auto-compaction interval based on dirty ratio and WAL size.
     double computeAdaptiveInterval() const;

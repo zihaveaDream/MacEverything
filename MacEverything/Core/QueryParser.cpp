@@ -2,11 +2,32 @@
 #include "QueryFilterParser.h"
 #include <algorithm>
 
+namespace {
+// Matching options affect terms throughout a group, leaving metadata filters
+// intact. Explicit regex/whole-match modes retain their own matching behavior.
+void applyGroupModifier(QueryNode& node, const std::string& modifier) {
+    if (node.type == QueryNodeType::TERM) {
+        if (modifier == "case" || modifier == "nocase") node.caseSensitive = modifier == "case";
+        else if (node.mode == MatchMode::SUBSTRING || node.mode == MatchMode::GLOB) {
+            node.mode = (modifier == "ww" || modifier == "wholeword")
+                ? MatchMode::WHOLEWORD : MatchMode::WHOLEFILENAME;
+        }
+    }
+    for (auto& child : node.children) applyGroupModifier(*child, modifier);
+}
+
+bool isGroupModifier(const std::string& name) {
+    return name == "case" || name == "nocase" || name == "ww" || name == "wholeword"
+        || name == "wfn" || name == "wholefilename";
+}
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
 std::unique_ptr<QueryNode> QueryParser::parse(const std::string& input) {
+    if (input.size() > 65536) return nullptr;
     auto tokens = QueryTokenizer::tokenize(input);
     // If only END token, nothing to parse
     if (tokens.size() <= 1) return nullptr;
@@ -14,7 +35,7 @@ std::unique_ptr<QueryNode> QueryParser::parse(const std::string& input) {
     QueryParser parser(std::move(tokens));
     auto root = parser.parseOrExpr();
 
-    return root;
+    return parser.valid_ ? std::move(root) : nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -106,8 +127,11 @@ std::unique_ptr<QueryNode> QueryParser::parseAtom() {
 
     // Grouping: < or_expr >
     if (tok.type == TokenType::LANGLE) {
+        if (depth_ >= 128) { valid_ = false; return nullptr; }
         advance();
+        ++depth_;
         auto inner = parseOrExpr();
+        --depth_;
         // Consume closing '>' if present (tolerant of missing)
         match(TokenType::RANGLE);
         return inner;
@@ -122,6 +146,11 @@ std::unique_ptr<QueryNode> QueryParser::parseAtom() {
     // Filter: ext:cpp, size:>1mb, etc.
     if (tok.type == TokenType::FILTER) {
         advance();
+        if (tok.filterArg.empty() && isGroupModifier(tok.filterName) && peek().type == TokenType::LANGLE) {
+            auto group = parseAtom();
+            if (group) applyGroupModifier(*group, tok.filterName);
+            return group;
+        }
         auto node = QueryNode::makeFilter(tok.filterName, tok.filterArg);
         QueryFilterParser::parse(*node);
         return node;

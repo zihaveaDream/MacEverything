@@ -31,6 +31,7 @@ struct ContentView: View {
     @State private var resultListFocused = false
     @State private var showPathFilter = false
     @State private var showHistoryPopover = false
+    @State private var showDatabaseDetails = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -73,11 +74,12 @@ struct ContentView: View {
                         viewModel.deleteSelectedFile()
                     },
                     onArrowDown: {
-                        if viewModel.searchText.isEmpty {
-                            showHistoryPopover = true
-                            return true
+                        if SearchInput.normalized(viewModel.searchText).isEmpty && viewModel.displayItems.isEmpty {
+                            showHistoryPopover = settings.searchHistoryEnabled
+                            return settings.searchHistoryEnabled
                         }
-                        guard !viewModel.isContentSearch, !viewModel.displayItems.isEmpty else { return false }
+                        guard !viewModel.isSearching,
+                              viewModel.isContentSearch ? !viewModel.contentResults.isEmpty : !viewModel.displayItems.isEmpty else { return false }
                         resultListFocused = true
                         return true
                     },
@@ -101,6 +103,8 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .help(L10n.tr("Search History"))
+                .accessibilityLabel(L10n.tr("Search History"))
+                .disabled(!settings.searchHistoryEnabled)
                 .popover(isPresented: $showHistoryPopover, arrowEdge: .bottom) {
                     SearchHistoryPopoverContent(
                         entries: viewModel.historyStore.recentEntries(),
@@ -124,6 +128,8 @@ struct ContentView: View {
                 if !viewModel.searchText.isEmpty {
                     Button {
                         viewModel.searchText = ""
+                        resultListFocused = false
+                        isSearchFieldFocused = true
                         // H-8: .onChange(of: searchText) will trigger onSearchTextChanged() automatically
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -132,6 +138,8 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("clearButton")
+                    .accessibilityLabel(L10n.tr("Clear search"))
+                    .help(L10n.tr("Clear search"))
                 }
             }
             .padding(.horizontal, 16)
@@ -144,6 +152,8 @@ struct ContentView: View {
             )
             .padding(.horizontal, 8)
             .padding(.top, 8)
+
+            databaseSelector
 
             if !viewModel.isContentSearch {
                 QuickFilterBar(
@@ -195,7 +205,7 @@ struct ContentView: View {
                         Text("·")
                             .foregroundColor(.secondary)
                         if viewModel.resultLimitReached {
-                            Text(L10n.tr("More than %d results", Int(settings.snapshot.maxResults)))
+                            Text(L10n.tr("Result limit reached (%d)", viewModel.isContentSearch ? min(settings.snapshot.maxResults, 200) : settings.snapshot.maxResults))
                                 .foregroundColor(.secondary)
                                 .accessibilityIdentifier("matchCount")
                         } else {
@@ -267,9 +277,35 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                     Spacer()
                 }
+            } else if viewModel.awaitingSubmission {
+                searchStateMessage(L10n.tr("Press Return to search"), symbol: "return")
+            } else if viewModel.isSearching {
+                VStack(spacing: 12) {
+                    Spacer()
+                    ProgressView().controlSize(.large)
+                    Text(L10n.tr("Searching...")).foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .accessibilityIdentifier("searchInProgress")
             } else if viewModel.isContentSearch {
                 // Content search results
-                if viewModel.contentResults.isEmpty && !viewModel.contentKeyword.isEmpty && service.scanComplete {
+                if !settings.contentIndexingEnabled {
+                    searchStateMessage(L10n.tr("Enable content indexing in Settings to search file contents."), symbol: "doc.text.magnifyingglass")
+                } else if !viewModel.contentSearchAvailableForSelection {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: "externaldrive")
+                            .font(.system(size: 32))
+                        Text(L10n.tr("This disk supports filename search"))
+                            .font(.headline)
+                        Text(L10n.tr("Content search is available in the This Mac database. Remove infile: to search this disk's saved filenames."))
+                            .multilineTextAlignment(.center)
+                            .font(.callout)
+                        Spacer()
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 32)
+                } else if viewModel.contentResults.isEmpty && !viewModel.contentKeyword.isEmpty && service.scanComplete {
                     VStack(spacing: 8) {
                         Spacer()
                         if service.isContentIndexing {
@@ -310,10 +346,17 @@ struct ContentView: View {
                         Spacer()
                     }
                 } else {
+                    ScrollViewReader { scrollProxy in
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(viewModel.contentResults) { item in
                                 ContentResultRow(item: item, hints: viewModel.highlightHints,
+                                    isSelected: viewModel.selectedItemID == item.id,
+                                    onSelect: {
+                                        viewModel.selectContent(item)
+                                        resultListFocused = true
+                                        isSearchFieldFocused = false
+                                    },
                                     onDelete: {
                                         viewModel.removeContentItem(id: item.id)
                                     })
@@ -324,11 +367,18 @@ struct ContentView: View {
                     }
                     .id(scrollViewID)
                     .accessibilityIdentifier("contentResultsList")
+                    .background(resultKeyHandler)
+                    .onChange(of: viewModel.selectedItemID) {
+                        if let id = viewModel.selectedItemID { scrollProxy.scrollTo(id) }
+                    }
+                    }
 
                     if viewModel.totalMatches > 0 {
                         HStack {
                             Spacer()
-                            Text(L10n.tr("%d content matches", viewModel.contentResults.count))
+                            Text(viewModel.resultLimitReached
+                                 ? L10n.tr("Content result limit reached; narrow your search.")
+                                 : L10n.tr("%d content matches", viewModel.contentResults.count))
                                 .font(.callout)
                                 .foregroundColor(.secondary)
                                 .padding(8)
@@ -337,12 +387,23 @@ struct ContentView: View {
                         .background(Color(nsColor: .controlBackgroundColor))
                     }
                 }
-            } else if viewModel.displayItems.isEmpty && !viewModel.searchText.isEmpty && service.scanComplete {
+            } else if viewModel.displayItems.isEmpty && !SearchInput.normalized(viewModel.searchText).isEmpty && service.scanComplete {
                 VStack {
                     Spacer()
                     Text(L10n.tr("No results found"))
                         .foregroundColor(.secondary)
                         .accessibilityIdentifier("noResultsLabel")
+                    Text(L10n.tr("Try another term, or clear active filters."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if viewModel.quickFilter != .all || !viewModel.pathFilter.isEmpty || !viewModel.findbarFilter.isEmpty {
+                        Button(L10n.tr("Clear filters")) {
+                            viewModel.pathFilter = ""
+                            viewModel.findbarFilter = ""
+                            viewModel.onFindbarFilterChanged()
+                            viewModel.quickFilter = .all
+                        }
+                    }
                     Spacer()
                 }
             } else {
@@ -438,25 +499,7 @@ struct ContentView: View {
                             .id(scrollViewID)
                             .accessibilityIdentifier("fileResultsList")
                             .animation(.easeInOut(duration: 0.25), value: viewModel.showingRecent)
-                            .background(
-                                ResultListKeyHandler(
-                                    viewModel: viewModel,
-                                    wantsFocus: $resultListFocused,
-                                    onReturnFocusToSearch: {
-                                        resultListFocused = false
-                                        isSearchFieldFocused = true
-                                    },
-                                    onEscape: {
-                                        handleEscape()
-                                    },
-                                    onForwardCharacter: { chars in
-                                        resultListFocused = false
-                                        viewModel.searchText += chars
-                                        isSearchFieldFocused = true
-                                    }
-                                )
-                                .frame(width: 0, height: 0)
-                            )
+                            .background(resultKeyHandler)
                             .onChange(of: viewModel.selectedItemID) {
                                 if let id = viewModel.selectedItemID {
                                     // Scroll only enough to reveal the selection. Using
@@ -474,12 +517,14 @@ struct ContentView: View {
 
                 SelectionInfoBar(viewModel: viewModel)
 
-                if viewModel.totalMatches > 0 {
+                if (viewModel.showingRecent && !viewModel.displayItems.isEmpty) || viewModel.totalMatches > 0 {
                     HStack {
                         Spacer()
-                        Text(viewModel.resultLimitReached
-                             ? L10n.tr("Result %d, total results limited to %d; add search terms.", viewModel.displayItems.count, Int(settings.snapshot.maxResults))
-                             : L10n.tr("Showing %d of %d results", viewModel.displayItems.count, viewModel.totalMatches))
+                        Text(viewModel.showingRecent
+                             ? L10n.tr("Recent changes: showing %d of %d items", viewModel.displayItems.count, viewModel.recentItemCount)
+                             : (viewModel.resultLimitReached
+                                ? L10n.tr("Result %d, total results limited to %d; add search terms.", viewModel.displayItems.count, Int(settings.snapshot.maxResults))
+                                : L10n.tr("Showing %d of %d results", viewModel.displayItems.count, viewModel.totalMatches)))
                             .font(.callout)
                             .foregroundColor(.secondary)
                             .padding(8)
@@ -500,17 +545,33 @@ struct ContentView: View {
         .onAppear {
             updateSearchWindowTitle()
         }
+        .onReceive(NotificationCenter.default.publisher(for: SearchHistoryStore.didClear)) { _ in
+            viewModel.onHistoryCleared()
+            showHistoryPopover = false
+        }
         .onReceive(NotificationCenter.default.publisher(for: .clearContentIndex)) { _ in
             viewModel.clearContentResults()
         }
         .onReceive(NotificationCenter.default.publisher(for: .searchServiceDidRefresh)) { _ in
             viewModel.refreshForServiceUpdate()
         }
+        .onChange(of: settings.recentItemsLimit) {
+            viewModel.onRecentDisplaySettingsChanged()
+            scrollViewID += 1
+        }
+        .onChange(of: settings.startupDisplayMode) {
+            viewModel.onRecentDisplaySettingsChanged()
+            scrollViewID += 1
+        }
         .onChange(of: viewModel.quickFilter) {
             viewModel.onQuickFilterChanged()
         }
         .onChange(of: viewModel.pathFilter) {
             viewModel.onPathFilterChanged()
+        }
+        .onChange(of: viewModel.selectedDatabaseID) {
+            viewModel.onDatabaseSelectionChanged()
+            scrollViewID += 1
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             viewModel.onWindowFocusChanged(true)
@@ -537,9 +598,169 @@ struct ContentView: View {
     }
 
     private var previewURL: URL? {
+        if viewModel.isContentSearch { return viewModel.selectedContentItem.map { URL(fileURLWithPath: $0.filePath) } }
         guard let id = viewModel.selectedItemID,
-              let item = viewModel.displayItems.first(where: { $0.id == id }) else { return nil }
+              let item = viewModel.displayItems.first(where: { $0.id == id }),
+              IndexedFileAccess.isAvailable(item, databases: service.indexDatabases) else { return nil }
         return URL(fileURLWithPath: item.fullPath)
+    }
+
+    private func searchStateMessage(_ text: String, symbol: String) -> some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: symbol).font(.system(size: 30))
+            Text(text).multilineTextAlignment(.center)
+            Spacer()
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var resultKeyHandler: some View {
+        ResultListKeyHandler(
+            viewModel: viewModel, wantsFocus: $resultListFocused,
+            onReturnFocusToSearch: {
+                resultListFocused = false
+                isSearchFieldFocused = true
+            },
+            onEscape: { handleEscape() },
+            onForwardCharacter: { chars in
+                resultListFocused = false
+                viewModel.searchText += chars
+                isSearchFieldFocused = true
+            }
+        ).frame(width: 0, height: 0)
+    }
+
+    private var databaseSelector: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive")
+                .foregroundStyle(.secondary)
+            Picker(L10n.tr("Search database"), selection: $viewModel.selectedDatabaseID) {
+                Text(L10n.tr("All databases")).tag("")
+                ForEach(service.indexDatabases, id: \.identifier) { database in
+                    Text(databaseMenuLabel(database))
+                        .tag(database.identifier)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(minWidth: 260, idealWidth: 360, maxWidth: 420, alignment: .leading)
+            .layoutPriority(1)
+            .accessibilityLabel(L10n.tr("Search database"))
+            .accessibilityIdentifier("databaseSelector")
+            Text(viewModel.isContentSearch
+                 ? L10n.tr("Content search: This Mac")
+                 : L10n.tr("Offline = disconnected; saved filenames remain searchable"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Button {
+                showDatabaseDetails.toggle()
+            } label: {
+                Label(L10n.tr("Manage Databases"), systemImage: "externaldrive.badge.minus")
+            }
+            .buttonStyle(.borderless)
+            .popover(isPresented: $showDatabaseDetails) {
+                databaseDetails
+            }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, viewModel.isContentSearch ? 8 : 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func databaseStatus(_ database: MEIndexDatabase) -> String {
+        if database.syncing { return L10n.tr("Syncing...") }
+        if database.identifier == "local" { return L10n.tr("Available") }
+        return database.online ? L10n.tr("Mounted") : L10n.tr("Disconnected (saved index)")
+    }
+
+    private func databaseKind(_ database: MEIndexDatabase) -> String {
+        if database.identifier == "local" { return L10n.tr("Local index") }
+        return database.imagePath.isEmpty ? L10n.tr("Disk index") : L10n.tr("Disk image")
+    }
+
+    private func databaseMenuLabel(_ database: MEIndexDatabase) -> String {
+        var name = database.identifier == "local" ? L10n.tr("This Mac") : database.name
+        if service.indexDatabases.filter({ $0.name == database.name }).count > 1 {
+            name += " [\(database.identifier.prefix(8))]"
+        }
+        return L10n.tr("%@ · %@ · %d items · %@", name, databaseKind(database),
+                       Int(database.recordCount), databaseStatus(database))
+    }
+
+    private var databaseDetails: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.tr("Manage Databases")).font(.headline)
+            Text(L10n.tr("Each physical disk has its own saved file index. Mounted disk images such as DMG installers are ignored and do not create databases. Different disk IDs remain separate even when their names match."))
+            Text(L10n.tr("Mounted means the disk is connected. Disconnected means only its saved index is available; reconnect it to open files. Item counts include files and folders."))
+                .foregroundStyle(.secondary)
+            Text(L10n.tr("Only disconnected databases can be deleted. Eject a mounted disk first."))
+                .foregroundStyle(.secondary)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(service.indexDatabases, id: \.identifier) { database in
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(databaseMenuLabel(database)).fontWeight(.medium)
+                                Text(L10n.tr("Last mount location: %@", database.mountPath))
+                                if !database.imagePath.isEmpty {
+                                    Text(L10n.tr("Image file: %@", database.imagePath))
+                                } else if database.identifier != "local" {
+                                    Text(L10n.tr("Image source was not recorded; the name alone does not identify the disk type."))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(L10n.tr("Disk ID: %@", database.identifier)).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if database.identifier != "local" {
+                                Button(role: .destructive) {
+                                    confirmDatabaseDeletion(database)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(database.online || database.syncing)
+                                .help(database.online || database.syncing
+                                      ? L10n.tr("Eject this disk before deleting its database.")
+                                      : L10n.tr("Delete Database"))
+                            }
+                        }
+                        .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 280)
+        }
+        .font(.caption)
+        .padding(16)
+        .frame(width: 460)
+    }
+
+    private func confirmDatabaseDeletion(_ database: MEIndexDatabase) {
+        guard database.identifier != "local", !database.online, !database.syncing else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.tr("Delete “%@” Database?", database.name)
+        alert.informativeText = L10n.tr("This permanently removes the saved filename index. It does not delete files from the disk.")
+        alert.addButton(withTitle: L10n.tr("Delete"))
+        alert.addButton(withTitle: L10n.tr("Cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        service.deleteDatabase(database.identifier) { success in
+            guard !success else { return }
+            let failure = NSAlert()
+            failure.alertStyle = .warning
+            failure.messageText = L10n.tr("Could Not Delete Database")
+            failure.informativeText = L10n.tr("The database may have reconnected or is still synchronizing. Eject the disk and try again.")
+            failure.runModal()
+        }
     }
 
     private func updateTabTitle() {
@@ -801,7 +1022,8 @@ private struct SelectionInfoBar: View {
         segments.append(formatDate(item.modTime))
 
         // Creation / access times read live for the single selected file only.
-        if settings.showCreationDate || settings.showAccessDate {
+        if item.online && (settings.showCreationDate || settings.showAccessDate),
+           IndexedFileAccess.validate([item], showAlert: false) {
             let values = try? URL(fileURLWithPath: item.fullPath)
                 .resourceValues(forKeys: [.creationDateKey, .contentAccessDateKey])
             if settings.showCreationDate {
@@ -822,6 +1044,9 @@ private struct SelectionInfoBar: View {
         }
         if settings.showPath {
             segments.append(item.path)
+        }
+        if item.databaseID != "local" {
+            segments.append(item.online ? item.databaseName : L10n.tr("%@ · Offline", item.databaseName))
         }
         return segments.joined(separator: " ｜ ")
     }
@@ -880,6 +1105,32 @@ private struct QuickFilterBar: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .help(L10n.tr("Quick filters"))
+
+                Button {
+                    NotificationCenter.default.post(name: .rebuildIndex, object: nil)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(L10n.tr("Rebuild Index"))
+                            .font(.callout)
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.8))
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(L10n.tr("Rebuild Index"))
 
                 Button {
                     showPathFilter.toggle()

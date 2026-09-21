@@ -1,14 +1,27 @@
 #pragma once
 // ─────────── Helpers ───────────
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#else
+#include <fstream>
+#include <unistd.h>
+#endif
 
 static size_t getMemoryUsageMB() {
+#ifdef __APPLE__
     mach_task_basic_info_data_t info;
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
         return info.resident_size / (1024 * 1024);
     }
     return 0;
+#else
+    size_t totalPages = 0, residentPages = 0;
+    std::ifstream statm("/proc/self/statm");
+    if (!(statm >> totalPages >> residentPages)) return 0;
+    return residentPages * static_cast<size_t>(sysconf(_SC_PAGESIZE)) / (1024 * 1024);
+#endif
 }
 
 struct CpuTime {

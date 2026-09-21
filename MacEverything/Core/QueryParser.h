@@ -12,6 +12,7 @@
 ///   and_expr   ::= not_expr (not_expr)*        // space = implicit AND
 ///   not_expr   ::= '!' atom | atom
 ///   atom       ::= '<' or_expr '>'             // grouping
+///                | MODIFIER ':' '<' or_expr '>' // apply case/whole-match to terms
 ///                | QUOTED                      // exact phrase
 ///                | FILTER                      // ext:cpp, size:>1mb
 ///                | WORD                        // substring/glob
@@ -35,4 +36,6 @@ private:
 
     std::vector<Token> tokens_;
     size_t pos_ = 0;
+    size_t depth_ = 0;
+    bool valid_ = true;
 };

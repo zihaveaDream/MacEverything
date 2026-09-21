@@ -1,6 +1,7 @@
 #pragma once
 #include "QueryAST.h"
 #include "QueryDateParser.h"
+#include "QueryNumber.h"
 #include "StringUtils.h"
 #include <string>
 #include <cctype>
@@ -44,18 +45,23 @@ public:
             node.filterArg = me::toLower(arg);
         }
         // Phase 4: Modifiers — convert FILTER → TERM
-        else if (name == "case") {
-            node.type = QueryNodeType::TERM;
-            node.text = arg;
-            node.textLower = me::toLower(arg);
-            node.mode = MatchMode::SUBSTRING;
-            node.caseSensitive = true;
-        } else if (name == "nocase") {
-            node.type = QueryNodeType::TERM;
-            node.text = arg;
-            node.textLower = me::toLower(arg);
-            node.mode = MatchMode::SUBSTRING;
-            node.caseSensitive = false;
+        else if (name == "case" || name == "nocase") {
+            const bool sensitive = name == "case";
+            const auto colon = arg.find(':');
+            const auto modifier = me::toLower(arg.substr(0, colon));
+            if (colon != std::string::npos && (modifier == "regex" || modifier == "ww"
+                || modifier == "wholeword" || modifier == "wfn" || modifier == "wholefilename")) {
+                const auto value = arg.substr(colon + 1);
+                node.filterName = modifier;
+                node.filterArg = value;
+                parse(node);
+            } else {
+                node.type = QueryNodeType::TERM;
+                node.text = arg;
+                node.textLower = me::toLower(arg);
+                node.mode = MatchMode::SUBSTRING;
+            }
+            node.caseSensitive = sensitive;
         } else if (name == "regex") {
             node.type = QueryNodeType::TERM;
             node.text = arg;
@@ -138,14 +144,20 @@ private:
     /// Unified numeric parser: handles comparison operators, ranges, and size units.
     /// Supports: >N, >=N, <N, <=N, N..M (range), N (exact equality)
     static void parseNumericWithUnits(QueryNode& node, const std::string& arg) {
+        // Invalid/incomplete numeric input is an impossible range, never zero.
+        node.op = CompareOp::RANGE;
+        node.numVal1 = 1; node.numVal2 = 0;
         if (arg.empty()) return;
 
         // Check for range: N..M
         auto dotdot = arg.find("..");
         if (dotdot != std::string::npos) {
-            node.op = CompareOp::RANGE;
-            node.numVal1 = parseValueWithUnit(arg.substr(0, dotdot));
-            node.numVal2 = parseValueWithUnit(arg.substr(dotdot + 2));
+            auto lower = me::querySize(arg.substr(0, dotdot));
+            auto upper = me::querySize(arg.substr(dotdot + 2));
+            if (lower && upper && *lower <= *upper) {
+                node.numVal1 = *lower;
+                node.numVal2 = *upper;
+            }
             return;
         }
 
@@ -167,39 +179,12 @@ private:
             node.op = CompareOp::EQ;
         }
 
-        node.numVal1 = parseValueWithUnit(arg.substr(valStart));
+        if (auto value = me::querySize(arg.substr(valStart))) {
+            node.numVal1 = *value;
+        } else {
+            node.op = CompareOp::RANGE;
+            node.numVal1 = 1; node.numVal2 = 0;
+        }
     }
 
-    /// Parse a numeric value with optional size unit suffix.
-    /// Supports: b, kb, mb, gb, tb (case insensitive)
-    static uint64_t parseValueWithUnit(const std::string& s) {
-        if (s.empty()) return 0;
-
-        // Find where digits end and unit begins
-        size_t numEnd = 0;
-        while (numEnd < s.size() && (std::isdigit(static_cast<unsigned char>(s[numEnd])) || s[numEnd] == '.')) {
-            numEnd++;
-        }
-
-        if (numEnd == 0) return 0;
-
-        double value = std::stod(s.substr(0, numEnd));
-
-        // Parse unit suffix
-        std::string unit = me::toLower(s.substr(numEnd));
-
-        uint64_t multiplier = 1;
-        if (unit == "kb" || unit == "k") {
-            multiplier = 1024ULL;
-        } else if (unit == "mb" || unit == "m") {
-            multiplier = 1024ULL * 1024;
-        } else if (unit == "gb" || unit == "g") {
-            multiplier = 1024ULL * 1024 * 1024;
-        } else if (unit == "tb" || unit == "t") {
-            multiplier = 1024ULL * 1024 * 1024 * 1024;
-        }
-        // "b" or empty = bytes, no multiplier
-
-        return static_cast<uint64_t>(value * multiplier);
-    }
 };

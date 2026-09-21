@@ -22,6 +22,7 @@ struct ServiceConfig {
     std::string scanRoot = "/";
     std::vector<std::string> scanRoots;
     std::vector<std::string> excludedPaths;
+    std::vector<std::string> hardExcludedPaths;
     std::vector<std::string> excludedPatterns;
     std::vector<std::string> contentRoots;
     std::vector<std::string> contentExcludedPaths;
@@ -109,11 +110,18 @@ private:
     // Runs as a single background block tracked by backgroundGroup_.
     void runPhase2Completion();
     IndexMetadata buildMetadata();
+    void rememberRetryPaths(const std::vector<std::string>& paths);
+    std::vector<std::string> retryPaths();
 
     // ── FSEvents methods (ServiceEngine+FSEvents.cpp) ──
-    void applyFSEvents(const std::vector<FileSystemWatcher::Event>& events,
-                       std::shared_ptr<SearchEngine> engine);
-    void startMonitoring();
+    bool applyFSEvents(const std::vector<FileSystemWatcher::Event>& events,
+                       std::shared_ptr<SearchEngine> engine,
+                       bool deferRescans = false,
+                       std::vector<std::string>* deferredRescanPaths = nullptr);
+    void startMonitoring(uint64_t sinceEventId = 0);
+    bool reconcileRoots(const std::vector<std::string>& roots, std::shared_ptr<SearchEngine> engine, bool reportProgress = false);
+    bool mergeScanResults(const std::vector<std::string>& roots, DirectoryScanner& scanner,
+                          std::shared_ptr<SearchEngine> engine);
     void stopMonitoring();
     void scheduleRescanForPaths(const std::vector<std::string>& paths);
     void flushPendingRescans();
@@ -155,6 +163,10 @@ private:
     dispatch_group_t backgroundGroup_;
 
     // ── Atomic flags ──
+    std::mutex startupWorkMutex_;
+    std::atomic<bool> rebuildSearchOptions_{false};
+    std::atomic<uint64_t> safeEventId_{0};
+    std::atomic<bool> checkpointBlocked_{false};
     std::atomic<bool> isScanning_{false};
     std::atomic<bool> isMonitoring_{false};
     std::atomic<bool> isContentIndexing_{false};
@@ -164,6 +176,9 @@ private:
     std::atomic<bool> cancelContentIndexing_{false};
     std::atomic<uint64_t> contentIndexGeneration_{0};
     dispatch_semaphore_t contentIndexingSemaphore_;
+
+    std::mutex retryPathsMutex_;
+    std::set<std::string> pendingRetryPaths_;
 
     // ── Rescan debounce state ──
     std::mutex pendingRescanMutex_;

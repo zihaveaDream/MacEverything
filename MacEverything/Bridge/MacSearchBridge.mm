@@ -3,6 +3,11 @@
 #include "PathUtils.h"
 #include "Logger.h"
 #include "HighlightHintExtractor.h"
+#include "IndexStorageMigration.h"
+#import <AppKit/AppKit.h>
+#include <algorithm>
+#include <limits>
+#include <sys/mount.h>
 
 static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array) {
     std::vector<std::string> result;
@@ -12,6 +17,36 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
         result.emplace_back([item UTF8String]);
     }
     return result;
+}
+
+@interface MEFileResult ()
+@property (nonatomic, readwrite) NSString *databaseID;
+@property (nonatomic, readwrite) NSString *databaseName;
+@property (nonatomic, readwrite) BOOL online;
+@end
+
+@interface MEIndexDatabase ()
+@property (nonatomic, readwrite) NSString *identifier;
+@property (nonatomic, readwrite) NSString *name;
+@property (nonatomic, readwrite) NSString *mountPath;
+@property (nonatomic, readwrite) NSString *imagePath;
+@property (nonatomic, readwrite) BOOL online;
+@property (nonatomic, readwrite) uint32_t recordCount;
+@property (nonatomic, readwrite) BOOL syncing;
+@end
+@implementation MEIndexDatabase
+@end
+
+static ServiceConfig localConfiguration(ServiceConfig config) {
+    config.hardExcludedPaths.push_back("/Volumes");
+    config.hardExcludedPaths.push_back(PathUtils::getDefaultDataPath());
+    config.scanRoots.erase(std::remove_if(config.scanRoots.begin(), config.scanRoots.end(),
+        [](const std::string& root) { return root == "/Volumes" || root.rfind("/Volumes/", 0) == 0; }),
+        config.scanRoots.end());
+    if (config.scanRoots.empty()) config.scanRoots = {"/dev/null"};
+    config.scanRoot = config.scanRoots.front();
+    config.cachePath = PathUtils::getDefaultDataPath() + "/local";
+    return config;
 }
 
 @implementation MEFileResult
@@ -28,6 +63,9 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
         _type = type;
         _size = size;
         _modTime = modTime;
+        _databaseID = @"local";
+        _databaseName = NSLocalizedString(@"This Mac", nil);
+        _online = YES;
     }
     return self;
 }
@@ -115,10 +153,26 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
     if (self) {
         ServiceConfig config;
         config.scanRoot = "/";
-        config.cachePath = PathUtils::getDefaultCachePath();
+        config.scanRoots = {"/"};
+        config.cachePath = PathUtils::getDefaultDataPath() + "/local";
         config.logPath = PathUtils::getDefaultLogPath();
         config.httpPort = 19860;
-        _serviceEngine = std::make_shared<ServiceEngine>(config);
+        _configuration = config;
+        _serviceEngine = std::make_shared<ServiceEngine>(localConfiguration(config));
+        _volumeObservers = [NSMutableArray array];
+        __weak MacSearchBridge *weakSelf = self;
+        for (NSNotificationName name in @[NSWorkspaceDidMountNotification, NSWorkspaceDidUnmountNotification,
+                                         NSWorkspaceDidRenameVolumeNotification]) {
+            id observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+                addObserverForName:name object:nil queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *) {
+                    MacSearchBridge *strongSelf = weakSelf;
+                    if (!strongSelf) return;
+                    auto manager = [strongSelf _safeVolumeManager];
+                    if (manager) manager->refreshVolumes();
+                }];
+            [_volumeObservers addObject:observer];
+        }
 
         // Pre-install admin callbacks so HttpServer has them when auto-started
         [self _installAdminCallbacks];
@@ -147,7 +201,7 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
     config.excludedPatterns = NSStringArrayToVector(excludedPatterns);
     config.contentRoots = NSStringArrayToVector(contentRoots);
     config.contentExcludedPaths = NSStringArrayToVector(contentExcludedPaths);
-    config.cachePath = PathUtils::getDefaultCachePath();
+    config.cachePath = PathUtils::getDefaultDataPath() + "/local";
     config.logPath = PathUtils::getDefaultLogPath();
     config.httpPort = httpPort;
     config.includeHidden = includeHidden;
@@ -158,7 +212,54 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
     config.automaticMaintenanceEnabled = automaticMaintenanceEnabled;
     config.enablePinyinInitials = enablePinyinInitials;
     config.enablePathTrigramIndex = enablePathSearchAcceleration;
-    _serviceEngine->updateConfig(config);
+    {
+        std::lock_guard<std::mutex> lock(_volumeManagerMutex);
+        _configuration = config;
+    }
+    _serviceEngine->updateConfig(localConfiguration(config));
+    auto manager = [self _safeVolumeManager];
+    if (manager) {
+        config.excludedPaths.erase(std::remove(config.excludedPaths.begin(), config.excludedPaths.end(), "/Volumes"), config.excludedPaths.end());
+        manager->updateConfig(config);
+    }
+}
+
+- (std::shared_ptr<VolumeIndexManager>)_safeVolumeManager {
+    std::lock_guard<std::mutex> lock(_volumeManagerMutex);
+    return _volumeIndexes;
+}
+
+- (void)_startVolumeIndexes {
+    if (_terminating.load() || [self _safeVolumeManager]) return;
+    ServiceConfig config;
+    {
+        std::lock_guard<std::mutex> lock(_volumeManagerMutex);
+        config = _configuration;
+    }
+    // /Volumes was a blanket exclusion in older defaults. Specific per-disk
+    // exclusions still apply; each newly discovered disk now has its own index.
+    config.excludedPaths.erase(std::remove(config.excludedPaths.begin(), config.excludedPaths.end(), "/Volumes"), config.excludedPaths.end());
+    auto manager = std::make_shared<VolumeIndexManager>(config, PathUtils::getDefaultDataPath() + "/volumes");
+    __weak MacSearchBridge *weakSelf = self;
+    manager->onIndexChanged = [weakSelf] {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MacSearchBridge *s = weakSelf;
+            if (s.onIndexChanged) s.onIndexChanged();
+        });
+    };
+    NSString *catalogPath = [NSString stringWithUTF8String:(PathUtils::getDefaultDataPath() + "/volumes/catalog.plist").c_str()];
+    NSDictionary *catalog = [NSDictionary dictionaryWithContentsOfFile:catalogPath];
+    const auto localSnapshot = PathUtils::getDefaultDataPath() + "/local/index.v6";
+    if (![catalog[@"legacyMigrationComplete"] boolValue] || !std::filesystem::exists(localSnapshot)) {
+        auto legacy = prepareLegacyIndexMigration(PathUtils::getDefaultCachePath(), PathUtils::getDefaultDataPath());
+        if (legacy) manager->migrateLegacyRecords(legacy);
+    }
+    {
+        std::lock_guard<std::mutex> lock(_volumeManagerMutex);
+        if (_terminating.load()) return;
+        manager->start();
+        _volumeIndexes = manager;
+    }
 }
 
 // ═══════════════════════════════════════════════════════
@@ -174,7 +275,10 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
 }
 
 - (BOOL)isSyncing {
-    return _serviceEngine->isSyncing();
+    if (_serviceEngine->isSyncing()) return YES;
+    auto manager = [self _safeVolumeManager];
+    if (manager) for (const auto& database : manager->databases()) if (database.syncing) return YES;
+    return NO;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -217,10 +321,13 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
 - (void)startScanFrom:(NSString *)rootPath
            completion:(void (^)(uint32_t totalRecords))completion {
     [self _installCallbacks];
-
-    _serviceEngine->startFullScan([completion](uint32_t count, bool) {
+    auto manager = [self _safeVolumeManager];
+    if (manager) manager->rebuildOnlineVolumes();
+    __weak MacSearchBridge *weakSelf = self;
+    _serviceEngine->startFullScan([weakSelf, completion](uint32_t, bool) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) completion(count);
+            MacSearchBridge *s = weakSelf;
+            if (completion) completion(s ? [s liveRecordCount] : 0);
         });
     });
 }
@@ -230,10 +337,17 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
                      walPath:(NSString *)walPath
                   completion:(void (^)(uint32_t totalRecords, BOOL didFullScan))completion {
     [self _installCallbacks];
-
-    _serviceEngine->startIncremental([completion](uint32_t count, bool didFullScan) {
+    // The local cache is the launch-critical database. Loading archived volume
+    // indexes first made an otherwise sub-second local restore wait behind every
+    // disconnected DMG/external-disk database.
+    __weak MacSearchBridge *weakSelf = self;
+    _serviceEngine->startIncremental([weakSelf, completion](uint32_t count, bool didFullScan) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) completion(count, didFullScan ? YES : NO);
+            if (completion) completion(count, didFullScan);
+        });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            MacSearchBridge *s = weakSelf;
+            if (s) [s _startVolumeIndexes];
         });
     });
 }
@@ -286,6 +400,10 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
         return ci->getMaxFileSize();
     };
 
+    callbacks.onGetDatabases = [weakSelf]() -> std::vector<IndexDatabaseSource> {
+        MacSearchBridge *strongSelf = weakSelf;
+        return strongSelf ? [strongSelf _databaseSources:@""] : std::vector<IndexDatabaseSource>{};
+    };
     _serviceEngine->adminCallbacks = std::move(callbacks);
 }
 
@@ -299,6 +417,11 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
 }
 
 - (void)prepareForTermination {
+    _terminating.store(true);
+    for (id observer in _volumeObservers) [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:observer];
+    [_volumeObservers removeAllObjects];
+    auto manager = [self _safeVolumeManager];
+    if (manager) manager->shutdown();
     _serviceEngine->shutdown();
     LOG_INFO("Logger", "=== Log session ended ===");
     me::Logger::instance().shutdown();
@@ -371,78 +494,113 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
     return result;
 }
 
-- (NSArray<MEFileResult *> *)queryResults:(NSString *)keyword
-                               maxResults:(uint32_t)maxResults {
-    auto engine = _serviceEngine->safeEngine();
-    if (!engine) return @[];
+- (std::vector<IndexDatabaseSource>)_databaseSources:(NSString *)databaseID {
+    std::vector<IndexDatabaseSource> sources;
+    if (!databaseID.length || [databaseID isEqualToString:@"local"]) {
+        sources.push_back({"local", [NSLocalizedString(@"This Mac", nil) UTF8String], "/", true,
+            _serviceEngine->isScanning() || _serviceEngine->isSyncing(), _serviceEngine->safeEngine()});
+    }
+    auto manager = [self _safeVolumeManager];
+    if (manager && ![databaseID isEqualToString:@"local"]) {
+        for (const auto& [info, engine] : manager->searchableEngines([databaseID UTF8String])) {
+            auto displayName = info.name;
+            if (info.id.rfind("legacy-", 0) == 0) displayName += " · " + std::string([NSLocalizedString(@"Legacy index", nil) UTF8String]);
+            sources.push_back({info.id, displayName, info.mountPath, info.online, info.syncing, engine});
+        }
+    }
+    return sources;
+}
 
-    std::string key([keyword UTF8String]);
-    auto indices = engine->query(key, maxResults);
-    if (indices.empty()) return @[];
+- (NSArray<MEIndexDatabase *> *)indexDatabases {
+    NSMutableArray<MEIndexDatabase *> *databases = [NSMutableArray array];
+    std::map<std::string, std::string> imagePaths;
+    auto manager = [self _safeVolumeManager];
+    if (manager) for (const auto& info : manager->databases()) imagePaths[info.id] = info.imagePath;
+    for (const auto& source : [self _databaseSources:@""]) {
+        MEIndexDatabase *database = [[MEIndexDatabase alloc] init];
+        database.identifier = [NSString stringWithUTF8String:source.id.c_str()];
+        database.name = [NSString stringWithUTF8String:source.name.c_str()];
+        database.mountPath = [NSString stringWithUTF8String:source.mountPath.c_str()];
+        database.imagePath = [NSString stringWithUTF8String:imagePaths[source.id].c_str()];
+        database.online = source.online;
+        database.syncing = source.syncing;
+        database.recordCount = source.engine ? source.engine->liveRecordCount() : 0;
+        [databases addObject:database];
+    }
+    return databases;
+}
 
-    NSMutableArray<MEFileResult *> *results = [NSMutableArray arrayWithCapacity:indices.size()];
-    engine->forEachRecordWithPath(indices, [&](uint32_t, const FileRecord& r, const std::string& path) {
-        NSString *nsName = [NSString stringWithUTF8String:r.name.c_str()];
-        NSString *nsPath = [NSString stringWithUTF8String:path.c_str()];
-        if (!nsName || !nsPath) return;
-        [results addObject:[[MEFileResult alloc] initWithName:nsName
-                                                        path:nsPath
-                                                        type:r.type
-                                                        size:r.size
-                                                     modTime:r.modTime]];
+- (void)deleteIndexDatabase:(NSString *)databaseID
+                 completion:(void (^)(BOOL success))completion {
+    auto manager = [self _safeVolumeManager];
+    if (!manager || databaseID.length == 0 || [databaseID isEqualToString:@"local"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        return;
+    }
+    std::string identifier(databaseID.UTF8String ?: "");
+    void (^result)(BOOL) = [completion copy];
+    manager->removeDatabase(identifier, [result](bool success) {
+        dispatch_async(dispatch_get_main_queue(), ^{ result(success ? YES : NO); });
     });
+}
+
+- (BOOL)isDatabaseAvailable:(NSString *)databaseID {
+    if ([databaseID isEqualToString:@"local"]) return YES;
+    for (const auto& source : [self _databaseSources:databaseID]) {
+        if (!source.online || source.id.rfind("legacy-", 0) == 0) return NO;
+        NSString *path = [NSString stringWithUTF8String:source.mountPath.c_str()];
+        if (source.id.rfind("source-", 0) == 0) {
+            struct statfs mounted {};
+            return statfs(source.mountPath.c_str(), &mounted) == 0 &&
+                source.id == "source-" + std::string(mounted.f_mntfromname);
+        }
+        NSString *uuid = nil;
+        [[NSURL fileURLWithPath:path] getResourceValue:&uuid forKey:NSURLVolumeUUIDStringKey error:nil];
+        return [uuid isEqualToString:databaseID];
+    }
+    return NO;
+}
+
+static NSArray<MEFileResult *> *bridgeDatabaseResults(const std::vector<DatabaseFileResult>& rows) {
+    NSMutableArray<MEFileResult *> *results = [NSMutableArray arrayWithCapacity:rows.size()];
+    for (const auto& row : rows) {
+        const auto& r = row.record;
+        NSString *name = [NSString stringWithUTF8String:r.name.c_str()];
+        NSString *path = [NSString stringWithUTF8String:r.path.c_str()];
+        if (!name || !path) continue;
+        MEFileResult *result = [[MEFileResult alloc] initWithName:name path:path type:r.type size:r.size modTime:r.modTime];
+        result.databaseID = [NSString stringWithUTF8String:row.databaseID.c_str()];
+        result.databaseName = [NSString stringWithUTF8String:row.databaseName.c_str()];
+        result.online = row.online;
+        [results addObject:result];
+    }
     return results;
 }
 
-- (NSArray<MEFileResult *> *)queryResults:(NSString *)keyword
-                               maxResults:(uint32_t)maxResults
-                                sessionId:(uint64_t)sessionId {
-    auto engine = _serviceEngine->safeEngine();
-    if (!engine) return @[];
+- (NSArray<MEFileResult *> *)queryResults:(NSString *)keyword maxResults:(uint32_t)maxResults {
+    return [self queryResults:keyword maxResults:maxResults sessionId:0 databaseID:@""];
+}
 
-    std::string key([keyword UTF8String]);
-    auto indices = engine->query(key, maxResults, true, sessionId);
-    if (indices.empty()) return @[];
+- (NSArray<MEFileResult *> *)queryResults:(NSString *)keyword maxResults:(uint32_t)maxResults sessionId:(uint64_t)sessionId {
+    return [self queryResults:keyword maxResults:maxResults sessionId:sessionId databaseID:@""];
+}
 
-    NSMutableArray<MEFileResult *> *results = [NSMutableArray arrayWithCapacity:indices.size()];
-    engine->forEachRecordWithPath(indices, [&](uint32_t, const FileRecord& r, const std::string& path) {
-        NSString *nsName = [NSString stringWithUTF8String:r.name.c_str()];
-        NSString *nsPath = [NSString stringWithUTF8String:path.c_str()];
-        if (!nsName || !nsPath) return;
-        [results addObject:[[MEFileResult alloc] initWithName:nsName
-                                                        path:nsPath
-                                                        type:r.type
-                                                        size:r.size
-                                                     modTime:r.modTime]];
-    });
-    return results;
+- (NSArray<MEFileResult *> *)queryResults:(NSString *)keyword maxResults:(uint32_t)maxResults
+                               sessionId:(uint64_t)sessionId databaseID:(NSString *)databaseID {
+    return bridgeDatabaseResults(queryIndexDatabases([self _databaseSources:databaseID], [keyword UTF8String], maxResults, sessionId));
 }
 
 - (void)cancelSession:(uint64_t)sessionId {
-    auto engine = _serviceEngine->safeEngine();
-    if (!engine) return;
-    engine->cancelSession(sessionId);
+    cancelDatabaseQuery(sessionId);
+    for (const auto& source : [self _databaseSources:@""]) if (source.engine) source.engine->cancelSession(sessionId);
 }
 
 - (NSArray<MEFileResult *> *)recentResults:(uint32_t)count {
-    auto engine = _serviceEngine->safeEngine();
-    if (!engine) return @[];
+    return [self recentResults:count databaseID:@""];
+}
 
-    auto indices = engine->recentIndices(count);
-    if (indices.empty()) return @[];
-
-    NSMutableArray<MEFileResult *> *results = [NSMutableArray arrayWithCapacity:indices.size()];
-    engine->forEachRecordWithPath(indices, [&](uint32_t, const FileRecord& r, const std::string& path) {
-        NSString *nsName = [NSString stringWithUTF8String:r.name.c_str()];
-        NSString *nsPath = [NSString stringWithUTF8String:path.c_str()];
-        if (!nsName || !nsPath) return;
-        [results addObject:[[MEFileResult alloc] initWithName:nsName
-                                                        path:nsPath
-                                                        type:r.type
-                                                        size:r.size
-                                                     modTime:r.modTime]];
-    });
-    return results;
+- (NSArray<MEFileResult *> *)recentResults:(uint32_t)count databaseID:(NSString *)databaseID {
+    return bridgeDatabaseResults(queryIndexDatabases([self _databaseSources:databaseID], "", count, 0, true));
 }
 
 - (NSArray<MEHighlightHint *> *)parseHighlightHints:(NSString *)query {
@@ -488,17 +646,21 @@ static void collectUICommands(const QueryNode& node,
 }
 
 - (uint32_t)recordCount {
-    return _serviceEngine->recordCount();
+    uint64_t count = 0;
+    for (const auto& source : [self _databaseSources:@""]) if (source.engine) count += source.engine->recordCount();
+    return static_cast<uint32_t>(std::min<uint64_t>(count, UINT32_MAX));
 }
 
 - (uint32_t)liveRecordCount {
-    return _serviceEngine->liveRecordCount();
+    uint64_t count = 0;
+    for (const auto& source : [self _databaseSources:@""]) if (source.engine) count += source.engine->liveRecordCount();
+    return static_cast<uint32_t>(std::min<uint64_t>(count, UINT32_MAX));
 }
 
 - (uint64_t)indexMemoryApproxBytes {
-    auto engine = _serviceEngine->safeEngine();
-    if (!engine) return 0;
-    return static_cast<uint64_t>(engine->memoryBreakdown().totalApproxBytes);
+    uint64_t bytes = 0;
+    for (const auto& source : [self _databaseSources:@""]) if (source.engine) bytes += source.engine->memoryBreakdown().totalApproxBytes;
+    return bytes;
 }
 
 - (BOOL)saveIndexToFile:(NSString *)path {

@@ -1,10 +1,10 @@
 import Foundation
 
-/// Persists past search queries and provides prefix-based autocomplete suggestions.
+/// Injectable settings/storage; persisted revisions keep windows and Clear in sync.
 @MainActor
 final class SearchHistoryStore {
     static let defaultsKey = "searchHistory"
-    private static let minQueryLength = 2
+    static let didClear = Notification.Name("MacEverything.searchHistoryDidClear")
 
     struct Entry: Codable {
         var query: String
@@ -12,75 +12,68 @@ final class SearchHistoryStore {
         var count: Int
     }
 
+    private let defaults: UserDefaults
+    private let configuration: () -> (enabled: Bool, limit: Int)
     private var entries: [Entry] = []
+    private var storedData: Data?
 
-    init() {
-        load()
+    init(defaults: UserDefaults = .standard, configuration: @escaping () -> (enabled: Bool, limit: Int)) {
+        self.defaults = defaults
+        self.configuration = configuration
     }
 
-    // MARK: - Public API
-
     func recordQuery(_ query: String) {
-        let settings = AppSettings.shared.snapshot
-        guard settings.searchHistoryEnabled, settings.searchHistoryLimit > 0 else { return }
-
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= Self.minQueryLength,
-              !trimmed.lowercased().hasPrefix("infile:") else { return }
-
-        let lower = trimmed.lowercased()
-        if let idx = entries.firstIndex(where: { $0.query.lowercased() == lower }) {
-            entries[idx].lastUsed = Date()
-            entries[idx].count += 1
-            // Keep the most-recently-typed casing
-            entries[idx].query = trimmed
+        let settings = configuration()
+        guard settings.enabled, settings.limit > 0 else { return }
+        let query = SearchInput.normalized(query)
+        guard query.count >= 2, query.utf8.count <= 4096, SearchInput.contentKeyword(query) == nil else { return }
+        synchronize()
+        let lower = query.lowercased()
+        if let index = entries.firstIndex(where: { $0.query.lowercased() == lower }) {
+            entries[index].query = query
+            entries[index].lastUsed = Date()
+            if entries[index].count < Int.max { entries[index].count += 1 }
         } else {
-            entries.append(Entry(query: trimmed, lastUsed: Date(), count: 1))
+            entries.append(Entry(query: query, lastUsed: Date(), count: 1))
         }
-
-        // Evict oldest entries when over capacity
-        if entries.count > settings.searchHistoryLimit {
-            entries.sort { $0.lastUsed > $1.lastUsed }
-            entries = Array(entries.prefix(settings.searchHistoryLimit))
-        }
-
-        save()
+        entries.sort { $0.lastUsed > $1.lastUsed }
+        entries = Array(entries.prefix(min(settings.limit, 5000)))
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        storedData = data
+        defaults.set(data, forKey: Self.defaultsKey)
     }
 
     func recentEntries(limit: Int = 20) -> [Entry] {
-        guard AppSettings.shared.snapshot.searchHistoryEnabled else { return [] }
-        let sorted = entries.sorted { $0.lastUsed > $1.lastUsed }
-        return Array(sorted.prefix(limit))
+        let settings = configuration()
+        guard settings.enabled, settings.limit > 0, limit > 0 else { return [] }
+        synchronize()
+        return Array(entries.prefix(min(limit, settings.limit, 5000)))
     }
 
     func bestMatch(for prefix: String) -> String? {
-        guard AppSettings.shared.snapshot.searchHistoryEnabled else { return nil }
         guard !prefix.isEmpty else { return nil }
-        let lowerPrefix = prefix.lowercased()
-
-        let matches = entries.filter { $0.query.lowercased().hasPrefix(lowerPrefix) }
-        // Sort by frequency desc, then recency desc
-        let best = matches.max { a, b in
-            if a.count != b.count { return a.count < b.count }
-            return a.lastUsed < b.lastUsed
-        }
-        return best?.query
+        let prefix = prefix.lowercased()
+        return recentEntries(limit: 5000).filter { $0.query.lowercased().hasPrefix(prefix) }
+            .max { lhs, rhs in
+                lhs.count == rhs.count ? lhs.lastUsed < rhs.lastUsed : lhs.count < rhs.count
+            }?.query
     }
 
-    // MARK: - Persistence
-
-    private func load() {
-        guard let data = UserDefaults.standard.data(forKey: Self.defaultsKey) else { return }
-        do {
-            entries = try JSONDecoder().decode([Entry].self, from: data)
-        } catch {
-            AppLogger.warn("SearchHistory", "Failed to decode search history: \(error)")
+    private func synchronize() {
+        let data = defaults.data(forKey: Self.defaultsKey)
+        guard data != storedData else { return }
+        storedData = data
+        guard let data, data.count <= 32 * 1024 * 1024,
+              let decoded = try? JSONDecoder().decode([Entry].self, from: data) else {
             entries = []
+            return
         }
-    }
-
-    private func save() {
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        var seen = Set<String>()
+        entries = decoded.sorted { $0.lastUsed > $1.lastUsed }.filter {
+            $0.query.count >= 2 && $0.query.utf8.count <= 4096 && $0.count > 0
+                && SearchInput.contentKeyword($0.query) == nil
+                && seen.insert($0.query.lowercased()).inserted
+        }
+        entries = Array(entries.prefix(5000))
     }
 }

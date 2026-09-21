@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000E3 /* DiskAccessProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E3; };
+		A10000E2 /* FileActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E2; };
+		A10000E1 /* SearchInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E1; };
+		E1000001 /* VolumeIndexManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = E2000001; };
 		C1000001 /* mcp_main.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C2000001; };
 		A1000001 /* MacEverythingApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001; };
 		A1000002 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000002; };
@@ -83,6 +87,11 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		A20000E3 /* DiskAccessProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiskAccessProbe.swift; sourceTree = "<group>"; };
+		A20000E2 /* FileActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions.swift; sourceTree = "<group>"; };
+		A20000E1 /* SearchInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchInput.swift; sourceTree = "<group>"; };
+		E2000001 /* VolumeIndexManager.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = VolumeIndexManager.mm; sourceTree = "<group>"; };
+		E2000002 /* VolumeIndexManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VolumeIndexManager.h; sourceTree = "<group>"; };
 		A2000001 /* MacEverythingApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacEverythingApp.swift; sourceTree = "<group>"; };
 		A2000002 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		A2000003 /* SearchViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchViewModel.swift; sourceTree = "<group>"; };
@@ -304,6 +313,9 @@
 				A2000001 /* MacEverythingApp.swift */,
 				A2000002 /* AppDelegate.swift */,
 				A2000003 /* SearchViewModel.swift */,
+				A20000E3 /* DiskAccessProbe.swift */,
+				A20000E2 /* FileActions.swift */,
+				A20000E1 /* SearchInput.swift */,
 				A2000004 /* ContentView.swift */,
 				A2000005 /* ResultRow.swift */,
 				A2000006 /* PermissionView.swift */,
@@ -375,6 +387,8 @@
 				A2000033 /* HttpServer.h */,
 				A2000034 /* HttpServer.cpp */,
 				A2000035 /* ServiceEngine.h */,
+				E2000001 /* VolumeIndexManager.mm */,
+				E2000002 /* VolumeIndexManager.h */,
 				A2000036 /* ServiceEngine.cpp */,
 				A2000037 /* ServiceEngine+FSEvents.cpp */,
 				A2000038 /* ServiceEngine+Content.cpp */,
@@ -504,6 +518,9 @@
 				A1000001 /* MacEverythingApp.swift in Sources */,
 				A1000002 /* AppDelegate.swift in Sources */,
 				A1000003 /* SearchViewModel.swift in Sources */,
+				A10000E3 /* DiskAccessProbe.swift in Sources */,
+				A10000E2 /* FileActions.swift in Sources */,
+				A10000E1 /* SearchInput.swift in Sources */,
 				A1000004 /* ContentView.swift in Sources */,
 				A1000005 /* ResultRow.swift in Sources */,
 				A1000006 /* PermissionView.swift in Sources */,
@@ -539,6 +556,7 @@
 				A1000034 /* FlatIndexWriter.cpp in Sources */,
 				A1000021 /* HttpServer.cpp in Sources */,
 				A1000022 /* ServiceEngine.cpp in Sources */,
+				E1000001 /* VolumeIndexManager.mm in Sources */,
 				A1000023 /* ServiceEngine+FSEvents.cpp in Sources */,
 				A1000024 /* ServiceEngine+Content.cpp in Sources */,
 				D1000001 /* MCPConfigManager.swift in Sources */,

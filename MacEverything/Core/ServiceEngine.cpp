@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <fnmatch.h>
 #include <sstream>
+#include <unordered_map>
+#include <cerrno>
 
 namespace fs = std::filesystem;
 
@@ -77,6 +79,22 @@ bool hasSystemAllowedPath(const std::vector<std::string>& roots, const std::stri
     return false;
 }
 
+class BufferedStartupWAL {
+public:
+    explicit BufferedStartupWAL(std::shared_ptr<IndexPersistence> persistence)
+        : persistence_(std::move(persistence)) {
+        if (persistence_) persistence_->setBufferedWALWrites(true);
+    }
+    ~BufferedStartupWAL() { finish(); }
+    void finish() {
+        if (!persistence_) return;
+        persistence_->setBufferedWALWrites(false);
+        persistence_.reset();
+    }
+private:
+    std::shared_ptr<IndexPersistence> persistence_;
+};
+
 std::vector<std::string> exclusionsForRoots(const std::vector<std::string>& roots,
                                             const std::vector<std::string>& excludedPaths) {
     std::vector<std::string> filtered;
@@ -124,6 +142,10 @@ ServiceEngine::~ServiceEngine() {
 
 void ServiceEngine::updateConfig(const ServiceConfig& config) {
     bool restartHttp = config_.httpPort != config.httpPort;
+    if (config_.enablePinyinInitials != config.enablePinyinInitials ||
+        config_.enablePathTrigramIndex != config.enablePathTrigramIndex) {
+        rebuildSearchOptions_.store(true, std::memory_order_release);
+    }
     config_ = config;
 
     if (restartHttp) {
@@ -161,6 +183,7 @@ std::shared_ptr<IndexPersistence> ServiceEngine::safePersistence() {
 void ServiceEngine::setPersistence(std::shared_ptr<IndexPersistence> persistence) {
     std::unique_lock lock(persistenceMutex_);
     persistence_ = persistence;
+    if (persistence_) persistence_->setMetadataProvider([this] { return this->buildMetadata(); });
 }
 
 std::shared_ptr<ContentIndexPersistence> ServiceEngine::safeContentPersistence() {
@@ -193,7 +216,7 @@ uint32_t ServiceEngine::liveRecordCount() {
 
 IndexMetadata ServiceEngine::buildMetadata() {
     IndexMetadata meta;
-    meta.lastEventId = watcher_ ? watcher_->getLastEventId() : 0;
+    meta.lastEventId = safeEventId_.load(std::memory_order_acquire);
     auto roots = effectiveScanRoots();
     std::string joinedRoots;
     for (size_t i = 0; i < roots.size(); i++) {
@@ -205,6 +228,9 @@ IndexMetadata ServiceEngine::buildMetadata() {
     meta.extra[IndexMetadata::kRecordFormat] = "v6_flat";
     meta.extra[IndexMetadata::kOSVersion] = PathUtils::getOSVersionString();
     meta.extra["config_signature"] = configSignature();
+    std::string retries;
+    for (const auto& path : retryPaths()) retries += std::to_string(path.size()) + ":" + path;
+    meta.extra["pending_reconcile_paths"] = std::move(retries);
     return meta;
 }
 
@@ -213,62 +239,71 @@ IndexMetadata ServiceEngine::buildMetadata() {
 // ═══════════════════════════════════════════════════════
 
 void ServiceEngine::startFullScan(StartupCallback completion) {
+    if (shuttingDown_.load(std::memory_order_acquire)) return;
     isScanning_.store(true, std::memory_order_relaxed);
     stopMonitoring();
-
-    auto roots = effectiveScanRoots();
-    LOG_INFO("ServiceEngine", "startFullScan from " << roots.size() << " root(s)");
-
-    dispatch_group_async(backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        auto scanStart = std::chrono::steady_clock::now();
-        auto scanner = std::make_shared<DirectoryScanner>();
-
-        // Progress polling timer
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-            dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
-        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
-                                  200 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
-        std::weak_ptr<DirectoryScanner> scannerWeak = scanner;
-        auto progressCb = this->onScanProgress;
-        dispatch_source_set_event_handler(timer, ^{
-            if (!progressCb) return;
-            auto s = scannerWeak.lock();
-            if (!s) return;
-            const auto& stats = s->getStats();
-            progressCb(stats.fileCount.load(std::memory_order_relaxed),
-                       stats.dirCount.load(std::memory_order_relaxed));
-        });
-        dispatch_resume(timer);
-
-        scanner->scan(roots, this->scanConfig());
-        dispatch_source_cancel(timer);
-
-        auto results = scanner->takeResults();
-        auto engine = std::make_shared<SearchEngine>(searchOptionsFromConfig(this->config_));
-        engine->loadRecords(std::move(results));
-        uint32_t count = engine->liveRecordCount();
-
-        auto elapsed = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - scanStart).count();
-        LOG_INFO("ServiceEngine", "Scan completed: " << count << " records in " << elapsed << "s");
-
-        this->setEngine(engine);
-        this->isScanning_.store(false, std::memory_order_relaxed);
-
-        if (completion) completion(count, true);
-
-        if (this->config_.realtimeMonitoring) {
-            this->startMonitoring();
+    if (!instanceLock_.isLocked()) {
+        std::error_code error;
+        fs::create_directories(config_.cachePath, error);
+        if (!instanceLock_.tryLock(config_.cachePath + "/.instance.lock")) {
+            isScanning_.store(false);
+            if (completion) completion(0, false);
+            return;
         }
-
-        // Content indexing in background
-        dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            if (this->shuttingDown_.load(std::memory_order_acquire)) return;
-            if (this->config_.contentIndexingEnabled) {
-                this->setupContentPersistence();
-                this->startContentIndexing();
-            }
+    }
+    dispatch_group_async(backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        std::lock_guard<std::mutex> startupLock(this->startupWorkMutex_);
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+        this->stopMonitoring();
+        if (this->rebuildSearchOptions_.exchange(false, std::memory_order_acq_rel)) {
+            dispatch_sync(this->mutationQueue_, ^{
+                auto previous = this->safeEngine();
+                std::vector<FileRecord> records;
+                records.reserve(previous->liveRecordCount());
+                previous->forEachRecordInRange(0, previous->recordCount(),
+                    [&](uint32_t, const FileRecord& record, const std::string&) {
+                        if (record.type != 0) records.push_back(record);
+                    });
+                auto replacement = std::make_shared<SearchEngine>(searchOptionsFromConfig(this->config_));
+                replacement->loadRecords(std::move(records));
+                this->clearContentIndex();
+                auto oldPersistence = this->safePersistence();
+                if (oldPersistence) oldPersistence->flush(this->buildMetadata(), true);
+                this->setPersistence(nullptr);
+                oldPersistence.reset();
+                this->setEngine(std::move(replacement));
+            });
+        }
+        // The cursor precedes enumeration so changes during the scan replay later.
+        const uint64_t scanCursor = FileSystemWatcher::getCurrentSystemEventId();
+        auto engine = this->safeEngine();
+        dispatch_sync(this->mutationQueue_, ^{
+            this->reconcileRoots(this->effectiveScanRoots(), engine, true);
         });
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+        // Unreadable subtrees are persisted as retry work together with this cursor.
+        this->safeEventId_.store(scanCursor, std::memory_order_release);
+        this->checkpointBlocked_.store(false, std::memory_order_release);
+        auto persistence = this->safePersistence();
+        if (!persistence) {
+            const auto base = this->config_.cachePath + "/index";
+            persistence = std::make_shared<IndexPersistence>(engine, base + ".bin", base + ".wal",
+                                                             base + ".pages", base + ".ptable", base + ".v6");
+            this->setPersistence(persistence);
+            persistence->attachWAL();
+            persistence->setContentIndex(this->safeContentIndex());
+        }
+        persistence->flush(this->buildMetadata(), true);
+        this->isScanning_.store(false, std::memory_order_relaxed);
+        this->startupCompleted_.store(true, std::memory_order_release);
+        if (this->config_.realtimeMonitoring) this->startMonitoring(scanCursor);
+        if (this->config_.automaticMaintenanceEnabled) persistence->startAutoCompaction(300.0, this->watcher_);
+        if (this->config_.httpPort > 0) this->startHttpServer(this->config_.httpPort);
+        if (completion) completion(engine->liveRecordCount(), true);
+        if (this->config_.contentIndexingEnabled) {
+            this->setupContentPersistence();
+            this->startContentIndexing();
+        }
     });
 }
 
@@ -277,6 +312,7 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
 // ═══════════════════════════════════════════════════════
 
 void ServiceEngine::startIncremental(StartupCallback completion) {
+    if (shuttingDown_.load(std::memory_order_acquire)) return;
     isScanning_.store(true, std::memory_order_relaxed);
     startupCompleted_.store(false, std::memory_order_relaxed);
     isSyncing_.store(false, std::memory_order_relaxed);
@@ -288,13 +324,18 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
         fs::create_directories(cacheDir);
         std::string lockPath = cacheDir + "/.instance.lock";
         if (!instanceLock_.tryLock(lockPath)) {
-            LOG_WARN("ServiceEngine", "Another instance may be running — proceeding with caution");
+            LOG_ERROR("ServiceEngine", "Database is locked by another instance; startup cancelled");
+            isScanning_.store(false, std::memory_order_relaxed);
+            if (completion) completion(0, false);
+            return;
         }
     }
 
     LOG_INFO("ServiceEngine", "startIncremental from " << effectiveScanRoots().size() << " root(s)");
 
     dispatch_group_async(backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        std::lock_guard<std::mutex> startupLock(this->startupWorkMutex_);
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
         auto incrementalStart = std::chrono::steady_clock::now();
         auto engine = std::make_shared<SearchEngine>(searchOptionsFromConfig(this->config_));
 
@@ -308,10 +349,36 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
             engine, cacheStr, walStr, pagesStr, ptableStr, v6Str);
 
         uint64_t lastEventId = persistence->load(this->configSignature());
+        {
+            const auto metadata = persistence->loadedMetadata();
+            const auto found = metadata.extra.find("pending_reconcile_paths");
+            if (found != metadata.extra.end()) {
+                const auto& encoded = found->second;
+                size_t offset = 0;
+                std::vector<std::string> paths;
+                while (offset < encoded.size()) {
+                    const auto colon = encoded.find(':', offset);
+                    if (colon == std::string::npos || colon - offset > 10) break;
+                    size_t length = 0;
+                    bool valid = colon > offset;
+                    for (size_t i = offset; i < colon; ++i) {
+                        if (encoded[i] < '0' || encoded[i] > '9') { valid = false; break; }
+                        length = length * 10 + static_cast<size_t>(encoded[i] - '0');
+                    }
+                    if (!valid || length > encoded.size() - colon - 1) break;
+                    paths.push_back(encoded.substr(colon + 1, length));
+                    offset = colon + 1 + length;
+                }
+                this->rememberRetryPaths(paths);
+            }
+        }
+        this->safeEventId_.store(lastEventId, std::memory_order_release);
+        this->checkpointBlocked_.store(false, std::memory_order_release);
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
         auto indexLoadDone = std::chrono::steady_clock::now();
         uint32_t loadedCount = engine->liveRecordCount();
 
-        if (lastEventId > 0 && loadedCount > 0) {
+        if (loadedCount > 0) {
             // Have cached index: deliver immediately, then sync in background
             auto sharedPersistence = std::shared_ptr<IndexPersistence>(std::move(persistence));
 
@@ -326,62 +393,30 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
             this->isScanning_.store(false, std::memory_order_relaxed);
             this->isSyncing_.store(true, std::memory_order_relaxed);
 
-            // Auto-start HTTP server once engine is available
-            if (config_.httpPort > 0) {
-                this->startHttpServer(config_.httpPort);
-            }
-
             sharedPersistence->attachWAL();
             sharedPersistence->setContentIndex(this->safeContentIndex());
 
             uint32_t count = engine->liveRecordCount();
             if (completion) completion(count, false);
 
-            // Dispatch Phase 2: build trigram indices in background
-            if (engine->isPhase2Pending()) {
-                dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                    if (this->shuttingDown_.load(std::memory_order_acquire)) return;
-                    this->runPhase2Completion();
-                });
-            }
-
-            this->backgroundSyncEngine(engine, sharedPersistence, lastEventId, incrementalStart, indexLoadDone);
-            return;
-        }
-
-        // No cache: full scan
-        this->startFullScan([this, completion](uint32_t count, bool) {
-            bool expected = false;
-            if (!this->startupCompleted_.compare_exchange_strong(expected, true,
-                    std::memory_order_acq_rel)) {
-                return;
-            }
-
-            std::string cacheStr = config_.cachePath + "/index.bin";
-            std::string walStr   = config_.cachePath + "/index.wal";
-            std::string pagesStr = config_.cachePath + "/index.pages";
-            std::string ptableStr = config_.cachePath + "/index.ptable";
-            std::string v6Str    = config_.cachePath + "/index.v6";
-
-            auto newPersistence = std::make_shared<IndexPersistence>(
-                this->safeEngine(), cacheStr, walStr, pagesStr, ptableStr, v6Str);
-            this->setPersistence(newPersistence);
-            newPersistence->attachWAL();
-            newPersistence->setContentIndex(this->safeContentIndex());
-            if (this->config_.automaticMaintenanceEnabled) {
-                newPersistence->startAutoCompaction(300.0, this->watcher_);
-            }
-
-            auto meta = this->buildMetadata();
-            newPersistence->flush(meta, /*force=*/true);
-
-            // Auto-start HTTP server once engine is available
+            // HTTP startup is optional launch work. Never hold the cache-ready
+            // callback behind socket setup or port probing.
             if (config_.httpPort > 0) {
                 this->startHttpServer(config_.httpPort);
             }
 
-            if (completion) completion(count, true);
-        });
+            // Build secondary indices after synchronization has applied its changes.
+            // Otherwise a large reconciliation arriving during Phase 2 must be
+            // replayed into the newly built indices under the engine's write lock.
+            this->backgroundSyncEngine(engine, sharedPersistence, lastEventId, incrementalStart, indexLoadDone);
+            return;
+        }
+
+        // No cache: enumerate once and create persistence against this same engine.
+        this->setEngine(engine);
+        this->setPersistence(std::shared_ptr<IndexPersistence>(std::move(persistence)));
+        this->safePersistence()->attachWAL();
+        this->startFullScan(completion);
     });
 }
 
@@ -439,163 +474,240 @@ void ServiceEngine::backgroundSyncEngine(
     std::chrono::steady_clock::time_point indexLoadDone)
 {
     dispatch_group_async(backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        // Try FSEvents replay
+        std::lock_guard<std::mutex> startupLock(this->startupWorkMutex_);
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+        if (engine != this->safeEngine()) return; // Superseded by an explicit option rebuild.
+        // The saved cursor is not advanced until the final snapshot. A crash
+        // during this bounded startup window safely replays from the old cursor,
+        // so avoid an fflush/fsync cycle for every changed record.
+        BufferedStartupWAL bufferedWAL(sharedPersistence);
+        const auto replayStart = std::chrono::steady_clock::now();
+        bool replaySucceeded = false;
+        std::string replayReason = sharedPersistence->needsReconciliation()
+            ? "configuration changed" : "no saved event cursor";
         auto replayDone = std::make_shared<std::atomic<bool>>(false);
-        auto journalTruncated = std::make_shared<std::atomic<bool>>(false);
-
-        auto watcherForReplay = std::make_unique<FileSystemWatcher>("replay");
-        auto* watcherPtr = watcherForReplay.get();
-
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-        auto roots = effectiveScanRoots();
-        watcherPtr->start(
-            roots,
-            lastEventId,
-            [this, engine](std::vector<FileSystemWatcher::Event> events) {
-                this->applyFSEvents(events, engine);
-            },
-            [replayDone, journalTruncated, watcherPtr, sem] {
-                replayDone->store(true);
-                journalTruncated->store(watcherPtr->isJournalTruncated());
-                dispatch_semaphore_signal(sem);
-            }
-        );
-
-        long result = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-        watcherForReplay->stop();
-
-        if (result == 0 && replayDone->load() && !journalTruncated->load()) {
-            // Replay succeeded
-            auto now = std::chrono::steady_clock::now();
-            auto loadTime = std::chrono::duration<double>(indexLoadDone - incrementalStart).count();
-            auto replayTime = std::chrono::duration<double>(now - indexLoadDone).count();
-            auto totalTime = std::chrono::duration<double>(now - incrementalStart).count();
-            LOG_INFO("ServiceEngine", "Incremental startup completed: "
-                     << engine->liveRecordCount() << " records — "
-                     << "index load " << loadTime << "s, "
-                     << "FSEvents replay " << replayTime << "s, "
-                     << "total " << totalTime << "s");
-
-            this->isSyncing_.store(false, std::memory_order_relaxed);
-            if (this->config_.realtimeMonitoring) {
-                this->startMonitoring();
-            }
-            if (this->config_.automaticMaintenanceEnabled) {
-                sharedPersistence->startAutoCompaction(300.0, this->watcher_);
-            }
-
-            if (this->config_.contentIndexingEnabled) {
-                dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        auto replayCursor = std::make_shared<std::atomic<uint64_t>>(lastEventId);
+        auto deferredReplayRescans = std::make_shared<std::vector<std::string>>();
+        if (lastEventId != 0) {
+            auto replayWatcher = std::make_shared<FileSystemWatcher>("replay");
+            auto* watcherPtr = replayWatcher.get();
+            auto replayFailed = std::make_shared<std::atomic<bool>>(false);
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            auto exclusions = this->scanConfig().excludedPaths;
+            exclusions.insert(exclusions.end(), this->config_.hardExcludedPaths.begin(), this->config_.hardExcludedPaths.end());
+            if (!this->config_.cachePath.empty()) exclusions.push_back(this->config_.cachePath);
+            replayWatcher->setExclusionPaths(std::move(exclusions));
+            replayWatcher->setEarlyAbortSemaphore(static_cast<void*>(sem));
+            replayWatcher->start(this->effectiveScanRoots(), lastEventId,
+                [this, engine, watcherPtr, replayFailed, replayCursor, deferredReplayRescans](std::vector<FileSystemWatcher::Event> events) {
                     if (this->shuttingDown_.load(std::memory_order_acquire)) return;
-                    this->setupContentPersistence();
-                    this->startContentIndexing();
-                });
+                    // Keep replay callbacks bounded. Directory repairs run once
+                    // after HistoryDone, outside the replay timeout window.
+                    if (watcherPtr->isJournalTruncated()) { replayFailed->store(true); return; }
+                    dispatch_sync(this->mutationQueue_, ^{
+                        if (!this->applyFSEvents(events, engine, true, deferredReplayRescans.get()))
+                            replayFailed->store(true);
+                        if (!replayFailed->load() && !this->checkpointBlocked_.load()) {
+                            uint64_t cursor = 0;
+                            for (const auto& event : events) cursor = std::max(cursor, event.eventId);
+                            auto previous = replayCursor->load(std::memory_order_relaxed);
+                            while (previous < cursor && !replayCursor->compare_exchange_weak(previous, cursor,
+                                   std::memory_order_release, std::memory_order_relaxed)) {}
+                            watcherPtr->acknowledgeEventId(cursor);
+                        }
+                    });
+                }, [replayDone, sem] { replayDone->store(true); dispatch_semaphore_signal(sem); });
+            const bool streamStarted = replayWatcher->isRunning();
+            // Short waits let shutdown cancel promptly, without freeing captured raw pointers.
+            for (int attempt = 0; attempt < 100 && !this->shuttingDown_.load(); ++attempt) {
+                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) break;
+                if (replayWatcher->isJournalTruncated() || !replayWatcher->isRunning()) break;
             }
-            if (this->onIndexChanged) this->onIndexChanged();
-            return;
+            replayWatcher->stop();
+            replaySucceeded = replayDone->load() && !replayFailed->load() && !replayWatcher->isJournalTruncated();
+            if (replaySucceeded) replayReason = "journal replay completed";
+            else if (!streamStarted) replayReason = "event stream failed to start";
+            else if (replayWatcher->isJournalTruncated()) replayReason = "journal history unavailable or dropped";
+            else if (replayFailed->load()) replayReason = "event application incomplete";
+            else replayReason = "history replay timed out after 10 seconds";
+            LOG_INFO("ServiceEngine", "Startup replay: " << replayReason
+                     << ", cursor=" << lastEventId
+                     << ", raw events=" << replayWatcher->totalEventsReceived());
+            dispatch_release(sem);
         }
-
-        // Replay failed: background full scan
-        LOG_WARN("ServiceEngine", "FSEvents replay failed — background full scan");
-
-        auto scanner = std::make_shared<DirectoryScanner>();
-
-        // Progress reporting
-        std::weak_ptr<DirectoryScanner> scannerWeak = scanner;
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-            dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
-        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
-                                  200 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
-        auto progressCb = this->onScanProgress;
-        dispatch_source_set_event_handler(timer, ^{
-            if (!progressCb) return;
-            auto s = scannerWeak.lock();
-            if (!s) return;
-            const auto& stats = s->getStats();
-            progressCb(stats.fileCount.load(std::memory_order_relaxed),
-                       stats.dirCount.load(std::memory_order_relaxed));
-        });
-        dispatch_resume(timer);
-
-        scanner->scan(this->effectiveScanRoots(), this->scanConfig());
-        dispatch_source_cancel(timer);
-
-        auto freshRecords = scanner->takeResults();
-
-        // Data-loss guard: this background sync runs only when a non-empty
-        // cached index was already loaded (lastEventId > 0 && loadedCount > 0).
-        // If the full scan returned nothing (or far fewer records than the live
-        // index, e.g. due to a permission/disk error), replacing the index here
-        // would wipe a large index down to near zero. Keep the existing index.
-        uint32_t existingCount = engine->liveRecordCount();
-        size_t freshCount = freshRecords.size();
-        bool suspiciouslySmall =
-            freshCount == 0 ||
-            (existingCount >= 1000 && freshCount < existingCount / 10);
-        if (existingCount > 0 && suspiciouslySmall) {
-            LOG_ERROR("ServiceEngine", "Background scan returned only " << freshCount
-                      << " records vs " << existingCount
-                      << " currently indexed — keeping existing index (possible permission/disk error)");
-            this->isSyncing_.store(false, std::memory_order_relaxed);
-            if (this->config_.realtimeMonitoring) {
-                this->startMonitoring();
-            }
-            if (this->config_.automaticMaintenanceEnabled) {
-                sharedPersistence->startAutoCompaction(300.0, this->watcher_);
-            }
-            if (this->onIndexChanged) this->onIndexChanged();
-            return;
+        const auto replayFinished = std::chrono::steady_clock::now();
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+        uint64_t resumeCursor = lastEventId;
+        if (!replaySucceeded) {
+            LOG_INFO("ServiceEngine", "Reconciling cached records by path and metadata: " << replayReason);
+            const uint64_t scanCursor = FileSystemWatcher::getCurrentSystemEventId();
+            dispatch_sync(this->mutationQueue_, ^{
+                this->reconcileRoots(this->effectiveScanRoots(), engine, true);
+            });
+            if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+            resumeCursor = scanCursor;
+            this->safeEventId_.store(scanCursor, std::memory_order_release);
+            this->checkpointBlocked_.store(false, std::memory_order_release);
         }
-
-        engine->loadRecords(std::move(freshRecords));
-        uint32_t finalCount = engine->liveRecordCount();
-
-        auto scanNow = std::chrono::steady_clock::now();
-        auto loadTime = std::chrono::duration<double>(indexLoadDone - incrementalStart).count();
-        auto scanTime = std::chrono::duration<double>(scanNow - indexLoadDone).count();
-        auto totalTime = std::chrono::duration<double>(scanNow - incrementalStart).count();
-        LOG_INFO("ServiceEngine", "Background scan completed: "
-                 << finalCount << " records — "
-                 << "index load " << loadTime << "s, "
-                 << "rescan " << scanTime << "s, "
-                 << "total " << totalTime << "s");
-
+        if (replaySucceeded) {
+            auto repairs = *deferredReplayRescans;
+            const auto retries = this->retryPaths();
+            repairs.insert(repairs.end(), retries.begin(), retries.end());
+            repairs = minimizeRescanPaths(std::move(repairs));
+            if (!repairs.empty()) dispatch_sync(this->mutationQueue_, ^{
+                this->reconcileRoots(repairs, engine);
+            });
+            // Advance the durable cursor only after every replay-requested
+            // repair has either completed or been retained in retry metadata.
+            resumeCursor = replayCursor->load(std::memory_order_acquire);
+            this->safeEventId_.store(resumeCursor, std::memory_order_release);
+            this->checkpointBlocked_.store(false, std::memory_order_release);
+        }
+        const auto reconcileFinished = std::chrono::steady_clock::now();
+        bufferedWAL.finish();
+        sharedPersistence->flush(this->buildMetadata(), true);
+        const auto persistenceFinished = std::chrono::steady_clock::now();
         this->isSyncing_.store(false, std::memory_order_relaxed);
-
-        sharedPersistence->stopAutoCompactionAndWait();
-
-        std::string cacheStr = config_.cachePath + "/index.bin";
-        std::string walStr   = config_.cachePath + "/index.wal";
-        std::string pagesStr = config_.cachePath + "/index.pages";
-        std::string ptableStr = config_.cachePath + "/index.ptable";
-        std::string v6Str    = config_.cachePath + "/index.v6";
-
-        auto newPersistence = std::make_shared<IndexPersistence>(
-            engine, cacheStr, walStr, pagesStr, ptableStr, v6Str);
-        this->setPersistence(newPersistence);
-        newPersistence->attachWAL();
-        newPersistence->setContentIndex(this->safeContentIndex());
-
-        if (this->config_.realtimeMonitoring) {
-            this->startMonitoring();
-        }
-        if (this->config_.automaticMaintenanceEnabled) {
-            newPersistence->startAutoCompaction(300.0, this->watcher_);
-        }
-
-        auto meta = this->buildMetadata();
-        newPersistence->flush(meta, /*force=*/true);
-
-        if (this->config_.contentIndexingEnabled) {
+        LOG_INFO("ServiceEngine", "Incremental synchronization finished in "
+                 << std::chrono::duration<double>(persistenceFinished - incrementalStart).count()
+                 << "s (load " << std::chrono::duration<double>(indexLoadDone - incrementalStart).count()
+                 << "s, replay " << std::chrono::duration<double>(replayFinished - replayStart).count()
+                 << "s, reconcile " << std::chrono::duration<double>(reconcileFinished - replayFinished).count()
+                 << "s, persist " << std::chrono::duration<double>(persistenceFinished - reconcileFinished).count() << "s)");
+        // The Phase 2 snapshot now includes startup changes, avoiding a second
+        // insertion of the entire reconciliation while holding the search lock.
+        if (engine->isPhase2Pending()) {
             dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 if (this->shuttingDown_.load(std::memory_order_acquire)) return;
-                this->setupContentPersistence();
-                this->startContentIndexing();
+                this->runPhase2Completion();
             });
+        }
+        // Resume from the applied cursor; events in the replay/live handoff are replayed.
+        if (this->config_.realtimeMonitoring) this->startMonitoring(resumeCursor);
+        if (this->config_.automaticMaintenanceEnabled) sharedPersistence->startAutoCompaction(300.0, this->watcher_);
+        if (this->config_.contentIndexingEnabled) {
+            this->setupContentPersistence();
+            this->startContentIndexing();
         }
         if (this->onIndexChanged) this->onIndexChanged();
     });
+}
+
+bool ServiceEngine::reconcileRoots(const std::vector<std::string>& roots,
+                                    std::shared_ptr<SearchEngine> engine, bool reportProgress) {
+    if (shuttingDown_.load(std::memory_order_acquire)) return false;
+    DirectoryScanner scanner;
+    auto config = scanConfig();
+    config.cancellationFlag = &shuttingDown_;
+    dispatch_queue_t progressQueue = nullptr;
+    dispatch_source_t progressTimer = nullptr;
+    if (reportProgress && onScanProgress) {
+        progressQueue = dispatch_queue_create("com.maceverything.scan.progress", DISPATCH_QUEUE_SERIAL);
+        progressTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, progressQueue);
+        auto progress = onScanProgress;
+        auto* scanPtr = &scanner;
+        dispatch_source_set_timer(progressTimer, DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(progressTimer, ^{
+            const auto& stats = scanPtr->getStats();
+            progress(stats.fileCount.load(), stats.dirCount.load());
+        });
+        dispatch_resume(progressTimer);
+    }
+    const auto scanStart = std::chrono::steady_clock::now();
+    scanner.scan(roots, config);
+    const auto scanFinished = std::chrono::steady_clock::now();
+    if (progressTimer) {
+        dispatch_source_cancel(progressTimer);
+        dispatch_sync(progressQueue, ^{});
+        dispatch_release(progressTimer);
+        dispatch_release(progressQueue);
+    }
+    if (reportProgress && onScanProgress) {
+        const auto& stats = scanner.getStats();
+        onScanProgress(stats.fileCount.load(), stats.dirCount.load());
+    }
+    if (scanner.isCancelled()) return false;
+    const bool complete = mergeScanResults(roots, scanner, engine);
+    LOG_INFO("ServiceEngine", "Reconciled " << roots.size() << " root(s): enumeration "
+             << std::chrono::duration<double>(scanFinished - scanStart).count()
+             << "s, comparison and mutations "
+             << std::chrono::duration<double>(std::chrono::steady_clock::now() - scanFinished).count() << "s");
+    if (!shuttingDown_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(retryPathsMutex_);
+        for (auto it = pendingRetryPaths_.begin(); it != pendingRetryPaths_.end();) {
+            if (scanner.wasPathScannedSuccessfully(*it)) it = pendingRetryPaths_.erase(it);
+            else ++it;
+        }
+        pendingRetryPaths_ = mergeRescanPaths(pendingRetryPaths_, minimizeRescanPaths(scanner.failedPaths()));
+    }
+    return complete;
+}
+
+void ServiceEngine::rememberRetryPaths(const std::vector<std::string>& paths) {
+    std::lock_guard<std::mutex> lock(retryPathsMutex_);
+    pendingRetryPaths_ = mergeRescanPaths(pendingRetryPaths_, minimizeRescanPaths(paths));
+}
+
+std::vector<std::string> ServiceEngine::retryPaths() {
+    std::lock_guard<std::mutex> lock(retryPathsMutex_);
+    return {pendingRetryPaths_.begin(), pendingRetryPaths_.end()};
+}
+
+bool ServiceEngine::mergeScanResults(const std::vector<std::string>& roots,
+                                     DirectoryScanner& scanner, std::shared_ptr<SearchEngine> engine) {
+    auto records = scanner.takeResults();
+    // Initial construction can build secondary indices once; existing databases
+    // retain stable record IDs and only mutate changed paths below.
+    if (engine->recordCount() == 0 && !fs::exists(config_.cachePath + "/index.v6")) {
+        engine->loadRecords(std::move(records));
+        return scanner.failedPaths().empty();
+    }
+    std::unordered_map<std::string, size_t> fresh;
+    fresh.reserve(records.size());
+    for (size_t i = 0; i < records.size(); ++i) fresh.emplace((records[i].path == "/" ? "/" : records[i].path + "/") + records[i].name, i);
+    std::vector<SearchEngine::MutationOp> operations;
+    const uint32_t count = engine->recordCount();
+    for (uint32_t offset = 0; offset < count; offset += 8192) {
+        if (shuttingDown_.load(std::memory_order_acquire)) return false;
+        engine->forEachRecordInRange(offset, std::min(8192u, count - offset),
+            [&](uint32_t, const FileRecord& old, const std::string&) {
+                if (old.type == 0) return;
+                const std::string path = (old.path == "/" ? "/" : old.path + "/") + old.name;
+                bool inScope = false;
+                for (const auto& root : roots) {
+                    if (pathContainsOrEquals(root, path) && path != root) { inScope = true; break; }
+                }
+                if (!inScope) return;
+                auto found = fresh.find(path);
+                if (found == fresh.end()) {
+                    if (scanner.wasPathScannedSuccessfully(path))
+                        operations.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
+                    return;
+                }
+                auto& record = records[found->second];
+                // Reading a file can update atime, and st_dev is a mount-session
+                // identity. Neither means the indexed filename metadata changed.
+                if (old.type != record.type || old.size != record.size || old.modTime != record.modTime ||
+                    old.birthTime != record.birthTime || old.inode != record.inode) {
+                    operations.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record)});
+                }
+                fresh.erase(found);
+            });
+    }
+    for (const auto& entry : fresh) operations.push_back({SearchEngine::MutationOp::UPDATE, entry.first,
+                                                         std::move(records[entry.second])});
+    LOG_INFO("ServiceEngine", "Reconciliation: " << operations.size() << " changed paths, "
+             << scanner.failedPaths().size() << " unreadable subtrees preserved");
+    // Bound write-lock duration so searches remain responsive during a large diff.
+    for (size_t offset = 0; offset < operations.size(); offset += 2048) {
+        if (shuttingDown_.load(std::memory_order_acquire)) return false;
+        const size_t end = std::min(offset + 2048, operations.size());
+        std::vector<SearchEngine::MutationOp> batch;
+        batch.reserve(end - offset);
+        for (size_t i = offset; i < end; ++i) batch.push_back(std::move(operations[i]));
+        engine->batchMutate(std::move(batch));
+    }
+    return scanner.failedPaths().empty();
 }
 
 // ═══════════════════════════════════════════════════════
@@ -607,7 +719,7 @@ void ServiceEngine::compactIndex() {
     auto persistence = safePersistence();
     if (persistence && watcher_) {
         LOG_TIMER("ServiceEngine", "compactIndex");
-        uint64_t eventId = watcher_->getLastEventId();
+        uint64_t eventId = safeEventId_.load(std::memory_order_acquire);
         persistence->setContentIndex(safeContentIndex());
         persistence->setContentIndexPersistence(safeContentPersistence());
         persistence->compact(eventId);
@@ -623,6 +735,7 @@ ScanConfig ServiceEngine::scanConfig() const {
     ScanConfig config;
     auto roots = effectiveScanRoots();
     config.excludedPaths = exclusionsForRoots(roots, config_.excludedPaths);
+    config.hardExcludedPaths = config_.hardExcludedPaths;
     config.excludedPatterns = config_.excludedPatterns;
     config.systemAllowedPaths = systemAllowedPathsForRoots(roots);
     config.includeHidden = config_.includeHidden;
@@ -643,6 +756,9 @@ bool ServiceEngine::isPathAllowedByConfig(const std::string& path, bool forConte
         }
     }
     if (!insideRoot) return false;
+    for (const auto& excluded : config_.hardExcludedPaths) {
+        if (pathContainsOrEquals(excluded, path)) return false;
+    }
 
     std::vector<std::string> excluded = exclusionsForRoots(roots, config_.excludedPaths);
     if (forContent) {
@@ -686,6 +802,8 @@ std::string ServiceEngine::configSignature() const {
     appendList(out, effectiveScanRoots());
     out << "|excludedPaths=";
     appendList(out, config_.excludedPaths);
+    out << "|hardExcludedPaths=";
+    appendList(out, config_.hardExcludedPaths);
     out << "|excludedPatterns=";
     appendList(out, config_.excludedPatterns);
     out << "|hidden=" << (config_.includeHidden ? 1 : 0);
@@ -705,6 +823,9 @@ void ServiceEngine::startHttpServer(uint16_t port) {
     if (!httpServer_) {
         httpServer_ = std::make_shared<HttpServer>();
     }
+    if (adminCallbacks.onRebuildIndex || adminCallbacks.onRebuildContentIndex) {
+        httpServer_->setAdminCallbacks(adminCallbacks);
+    }
     bool ok = httpServer_->start(port,
         [this]() -> std::shared_ptr<SearchEngine> { return this->safeEngine(); },
         [this]() -> std::shared_ptr<ContentIndex> { return this->safeContentIndex(); });
@@ -713,16 +834,17 @@ void ServiceEngine::startHttpServer(uint16_t port) {
         return;
     }
 
-    if (adminCallbacks.onRebuildIndex || adminCallbacks.onRebuildContentIndex) {
-        httpServer_->setAdminCallbacks(adminCallbacks);
-    }
 }
 
 void ServiceEngine::stopHttpServer() {
-    std::unique_lock lock(engineMutex_); // unique_lock: mutates httpServer_
-    if (httpServer_) {
-        httpServer_->stop();
+    std::shared_ptr<HttpServer> server;
+    {
+        std::shared_lock lock(engineMutex_);
+        server = httpServer_;
     }
+    // Request threads resolve database engines under engineMutex_; never hold
+    // that mutex while waiting for those threads to finish.
+    if (server) server->stop();
 }
 
 // ═══════════════════════════════════════════════════════
@@ -741,26 +863,21 @@ void ServiceEngine::shutdown() {
     cancelContentIndexing_.store(true, std::memory_order_relaxed);
     contentIndexGeneration_.fetch_add(1, std::memory_order_acq_rel);
 
-    // Wait for background GCD blocks with a timeout.
-    // Background blocks check shuttingDown_ and bail quickly, so this typically completes in < 500ms.
-    // The 3s timeout prevents infinite hangs if a block is stuck in I/O, ensuring the critical
-    // flush below can proceed before macOS's termination watchdog kills the process.
-    long waitResult = dispatch_group_wait(backgroundGroup_,
-        dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-    if (waitResult != 0) {
-        LOG_WARN("ServiceEngine", "Background tasks did not complete within 3s — proceeding with flush");
-    }
-
-    uint64_t lastEventId = watcher_ ? watcher_->getLastEventId() : 0;
-
+    // Stop event/timer producers, then join every block that captures this.
+    // Releasing after an arbitrary timeout leaves scanners and callbacks using freed state.
     stopMonitoring();
-
+    dispatch_group_wait(backgroundGroup_, DISPATCH_TIME_FOREVER);
+    dispatch_sync(mutationQueue_, ^{});
+    stopMonitoring(); // A startup already in flight may have reached monitoring before cancellation.
+    isScanning_.store(false);
+    isSyncing_.store(false);
     // Final compaction
     auto persistence = safePersistence();
     if (persistence) {
         persistence->setContentIndex(safeContentIndex());
         persistence->setContentIndexPersistence(safeContentPersistence());
-        persistence->compact(lastEventId, /*force=*/true);
+        persistence->compact(buildMetadata(), /*force=*/true);
+        persistence->setMetadataProvider({});
     }
     auto cp = safeContentPersistence();
     if (cp) {

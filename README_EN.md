@@ -84,12 +84,12 @@ Queries containing `/` enable structured path matching while keeping substring s
 
 | Filter | Description | Example |
 |--------|-------------|---------|
-| `ext:` | File extension | `ext:swift,h` |
-| `size:` | File size | `size:>1mb`, `size:100kb-5mb` |
+| `ext:` | File extension | `ext:swift;h` |
+| `size:` | File size | `size:>1mb`, `size:100kb..5mb` |
 | `type:` | File/folder | `type:folder` |
 | `path:` | Path contains | `path:Downloads` |
 | `nopath:` | Path excludes | `nopath:node_modules` |
-| `parent:` | Direct parent directory | `parent:src` |
+| `parent:` | Direct parent directory | `parent:/Users/me/src` |
 | `depth:` | Directory depth | `depth:<3` |
 | `dm:` | Date modified | `dm:today`, `dm:>2024-01-01` |
 | `dc:` | Date created | `dc:thisweek` |
@@ -352,6 +352,8 @@ MacEverything/
 
 ## Contributing
 
+Developer references: [current architecture](docs/architecture-current.md), [project review](docs/optimization/2026-09-05-project-review.md), [work log](docs/optimization/work-log.md), and [validation](docs/optimization/validation.md). Ubuntu can run `make test-portable`; native application and FSEvents acceptance still require macOS.
+
 Contributions are welcome! Please follow this workflow:
 
 1. Fork the repository
@@ -369,3 +371,7 @@ This project is licensed under the MIT License — see the [LICENSE](LICENSE) fi
 <p align="center">
   <b>If MacEverything helps you find files faster, consider giving it a star!</b>
 </p>
+
+### External disks and offline indexes
+
+Search defaults to all databases, with a per-window selector for this Mac or one disk. Each mounted volume has an independent durable index; filenames and paths remain searchable after ejecting it. Reconnection replays filesystem changes when its event journal is available, with conservative reconciliation otherwise. Databases live in `~/Library/Application Support/com.maceverything.app/`; upgrading retains a backup of the previous index. Content search currently applies to the local content index.

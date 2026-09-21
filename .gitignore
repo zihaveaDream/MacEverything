@@ -10,6 +10,7 @@ maceverything-daemon
 
 # Xcode
 *.xcuserdata
+xcuserdata/
 *.xcworkspace
 DerivedData/
 
@@ -37,4 +38,4 @@ docs/superpowers/
 
 # Local build logs
 error.log
-error_0602
+error_*
