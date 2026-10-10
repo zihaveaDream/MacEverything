@@ -355,3 +355,5 @@
 "New Tab" = "新建标签";
 "Close Tab" = "关闭标签";
 "Tab %d" = "标签 %d";
+
+"Loading saved index..." = "正在恢复已保存的索引…";

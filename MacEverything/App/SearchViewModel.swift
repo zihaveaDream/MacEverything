@@ -109,6 +109,7 @@ final class SearchServiceModel: ObservableObject {
     @Published var indexMemoryBytes: UInt64 = 0
     @Published var isMonitoring: Bool = false
     @Published var scannedCount: UInt64 = 0
+    @Published var isLoadingIndex: Bool = false
     @Published var isContentIndexing: Bool = false
     @Published var contentIndexProgress: (indexed: UInt32, total: UInt32)?
     @Published var contentIndexedCount: UInt32 = 0
@@ -143,11 +144,13 @@ final class SearchServiceModel: ObservableObject {
     }
 
     func startIncremental() {
+        isLoadingIndex = true
         isScanning = true
         scannedCount = 0
 
         bridge.onScanProgress = { [weak self] fileCount, dirCount in
             Task { @MainActor in
+                self?.isLoadingIndex = false
                 self?.scannedCount = fileCount + dirCount
             }
         }
@@ -191,6 +194,7 @@ final class SearchServiceModel: ObservableObject {
                 self.totalRecords = count
                 self.indexMemoryBytes = self.bridge.indexMemoryApproxBytes()
                 self.isScanning = false
+                self.isLoadingIndex = false
                 self.scanComplete = true
                 self.isMonitoring = self.bridge.isMonitoring
                 self.isSyncing = self.bridge.isSyncing
@@ -225,6 +229,7 @@ final class SearchServiceModel: ObservableObject {
         guard !isScanning else { return }
         indexChangeTask?.cancel()
         scanComplete = false
+        isLoadingIndex = false
         totalRecords = 0
         indexMemoryBytes = 0
         isMonitoring = false

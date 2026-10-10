@@ -193,6 +193,10 @@ uint32_t SearchEngine::findIndexForLowerPathUnlocked(const std::string& lowerFul
                 if (lowerFullPathMatchesRecordUnlocked(idx, lowerFullPath)) return idx;
             }
         }
+        // This index is complete even while secondary search indices are pending.
+        // A miss means absence; scanning all records here makes each newly seen
+        // path during WAL recovery/FSEvents O(database size).
+        return UINT32_MAX;
     }
     for (uint32_t i = 0; i < types_.size(); i++) {
         if (types_[i] == 0) continue;
@@ -1259,7 +1263,8 @@ void SearchEngine::replayWALEntries(std::vector<WALEntry>&& entries) {
             uint32_t idx = static_cast<uint32_t>(types_.size());
             std::string lower = me::toLower(e.record.name);
             uint32_t pIdx = internPath(e.record.path);
-            if (pIdx >= pathIdxToRecords_.size()) {
+            if (!phase2Pending_.load(std::memory_order_acquire) &&
+                pIdx >= pathIdxToRecords_.size()) {
                 ensurePathTrigramsForPathIdx(pIdx);
             }
             e.record.path.clear();
@@ -1271,11 +1276,13 @@ void SearchEngine::replayWALEntries(std::vector<WALEntry>&& entries) {
             namePool_.append(lower);
             pathIndices_.push_back(pIdx);
             setPathIndexUnlocked(lowerFull, idx);
-            addTrigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
-            addPinyinInitialsForRecord(idx);
-            addPathTrigramsForRecord(idx);
-            addExtensionForRecord(idx);
-            addCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
+            if (!phase2Pending_.load(std::memory_order_acquire)) {
+                addTrigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
+                addPinyinInitialsForRecord(idx);
+                addPathTrigramsForRecord(idx);
+                addExtensionForRecord(idx);
+                addCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
+            }
             if (idx / kRecordsPerPage >= dirtyPages_.size()) {
                 dirtyPages_.resize(idx / kRecordsPerPage + 1, false);
             }
@@ -1313,7 +1320,8 @@ void SearchEngine::replayWALEntries(std::vector<WALEntry>&& entries) {
             uint32_t newIdx = static_cast<uint32_t>(types_.size());
             std::string lower = me::toLower(e.record.name);
             uint32_t pIdx = internPath(e.record.path);
-            if (pIdx >= pathIdxToRecords_.size()) {
+            if (!phase2Pending_.load(std::memory_order_acquire) &&
+                pIdx >= pathIdxToRecords_.size()) {
                 ensurePathTrigramsForPathIdx(pIdx);
             }
             e.record.path.clear();
@@ -1325,11 +1333,13 @@ void SearchEngine::replayWALEntries(std::vector<WALEntry>&& entries) {
             namePool_.append(lower);
             pathIndices_.push_back(pIdx);
             setPathIndexUnlocked(lowerFull, newIdx);
-            addTrigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
-            addPinyinInitialsForRecord(newIdx);
-            addPathTrigramsForRecord(newIdx);
-            addExtensionForRecord(newIdx);
-            addCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
+            if (!phase2Pending_.load(std::memory_order_acquire)) {
+                addTrigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
+                addPinyinInitialsForRecord(newIdx);
+                addPathTrigramsForRecord(newIdx);
+                addExtensionForRecord(newIdx);
+                addCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
+            }
             if (newIdx / kRecordsPerPage >= dirtyPages_.size()) {
                 dirtyPages_.resize(newIdx / kRecordsPerPage + 1, false);
             }

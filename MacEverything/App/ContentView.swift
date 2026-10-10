@@ -162,7 +162,7 @@ struct ContentView: View {
                 if service.isScanning {
                     ProgressView()
                         .controlSize(.small)
-                    Text(L10n.tr("Scanning... %d items scanned", Int(service.scannedCount)))
+                    Text(service.isLoadingIndex ? L10n.tr("Loading saved index...") : L10n.tr("Scanning... %d items scanned", Int(service.scannedCount)))
                         .foregroundColor(.secondary)
                 } else if service.scanComplete {
                     if service.isSyncing {
@@ -262,7 +262,7 @@ struct ContentView: View {
                     Spacer()
                     ProgressView()
                         .controlSize(.large)
-                    Text(L10n.tr("Indexing files... %d items scanned", Int(service.scannedCount)))
+                    Text(service.isLoadingIndex ? L10n.tr("Loading saved index...") : L10n.tr("Indexing files... %d items scanned", Int(service.scannedCount)))
                         .font(.callout)
                         .foregroundColor(.secondary)
                     Spacer()
