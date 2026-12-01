@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="MacEverything/Assets.xcassets/AppIcon.appiconset/icon_256.png" alt="MacEverything 应用图标" width="88" height="88">
+
 # MacEverything
 
 **在 Mac 上按文件名、路径或中文首字母找文件。备份盘拔了，也能查出文件在哪块盘上。**

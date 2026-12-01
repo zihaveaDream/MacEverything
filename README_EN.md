@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="MacEverything/Assets.xcassets/AppIcon.appiconset/icon_256.png" alt="MacEverything app icon" width="88" height="88">
+
 # MacEverything
 
 **Search your Mac by filename, path or Chinese initials. Find out which backup drive holds a file even after you unplug it.**
