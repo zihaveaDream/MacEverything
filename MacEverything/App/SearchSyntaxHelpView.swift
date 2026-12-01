@@ -46,7 +46,7 @@ struct SearchSyntaxHelpView: View {
     private var wildcardSection: some View {
         SyntaxSection(title: L10n.tr("Wildcards / Glob")) {
             SyntaxRow("*", L10n.tr("Zero or more characters"))
-            SyntaxRow("?", L10n.tr("Exactly one character"))
+            SyntaxRow("part?.txt", L10n.tr("Matches part1.txt or partA.txt"))
             SyntaxRow("*.txt", L10n.tr("Files ending with .txt"))
             SyntaxRow("test*", L10n.tr("Files starting with test"))
             SyntaxRow("*keyword*", L10n.tr("Files containing keyword"))
@@ -55,8 +55,8 @@ struct SearchSyntaxHelpView: View {
 
     private var regexSection: some View {
         SyntaxSection(title: L10n.tr("Regex")) {
-            SyntaxRow("regex:pattern", L10n.tr("ECMAScript regex (case-insensitive)"))
-            SyntaxNote(L10n.tr("Example: regex:^test  regex:\\.cpp$"))
+            SyntaxRow("regex:pattern", L10n.tr("RE2 regular expression, case-insensitive by default"))
+            SyntaxRow("regex:\"^test\" ext:py", L10n.tr("Quote the pattern to add a filter after it"))
         }
     }
 
@@ -79,7 +79,7 @@ struct SearchSyntaxHelpView: View {
             SyntaxRow("size:medium", L10n.tr("100 KB – 1 MB"))
             SyntaxRow("size:large", L10n.tr("1 MB – 16 MB"))
             SyntaxRow("size:huge", L10n.tr("16 MB – 128 MB"))
-            SyntaxRow("size:gigantic", L10n.tr("> 128 MB"))
+            SyntaxRow("size:gigantic", L10n.tr("128 MB or larger"))
         }
     }
 
@@ -96,7 +96,7 @@ struct SearchSyntaxHelpView: View {
         SyntaxSection(title: L10n.tr("Path Filter")) {
             SyntaxRow("path:keyword", L10n.tr("Path contains keyword"))
             SyntaxRow("nopath:keyword", L10n.tr("Path does not contain keyword"))
-            SyntaxRow("parent:dirname", L10n.tr("Immediate parent matches"))
+            SyntaxRow("parent:/usr/local", L10n.tr("Direct children of /usr/local"))
             SyntaxRow("depth:<3", L10n.tr("Directory depth less than 3"))
             SyntaxRow("depth:>5", L10n.tr("Directory depth greater than 5"))
         }
@@ -120,9 +120,9 @@ struct SearchSyntaxHelpView: View {
 
     private var lengthFilterSection: some View {
         SyntaxSection(title: L10n.tr("Name Length Filter")) {
-            SyntaxRow("len:>10", L10n.tr("Filename longer than 10 chars"))
-            SyntaxRow("len:<5", L10n.tr("Filename shorter than 5 chars"))
-            SyntaxRow("len:>=8", L10n.tr("Filename at least 8 chars"))
+            SyntaxRow("len:>10", L10n.tr("Filename longer than 10 UTF-8 bytes"))
+            SyntaxRow("len:<5", L10n.tr("Filename shorter than 5 UTF-8 bytes"))
+            SyntaxRow("len:>=8", L10n.tr("Filename at least 8 UTF-8 bytes long"))
         }
     }
 
@@ -131,7 +131,7 @@ struct SearchSyntaxHelpView: View {
             SyntaxRow("case:term", L10n.tr("Force case-sensitive match"))
             SyntaxRow("nocase:term", L10n.tr("Force case-insensitive match"))
             SyntaxRow("ww:hello", L10n.tr("Whole word match"))
-            SyntaxRow("wfn:readme", L10n.tr("Whole filename match (without extension)"))
+            SyntaxRow("wfn:readme.md", L10n.tr("Match the entire filename, including its extension"))
             SyntaxNote(L10n.tr("Aliases: wholeword:  wholefilename:"))
         }
     }
@@ -159,7 +159,8 @@ struct SearchSyntaxHelpView: View {
 
     private var contentSearchSection: some View {
         SyntaxSection(title: L10n.tr("Content Search")) {
-            SyntaxRow("content:keyword", L10n.tr("Search file contents for keyword"))
+            SyntaxRow("infile:TODO", L10n.tr("Find TODO in indexed local text files"))
+            SyntaxNote(L10n.tr("Choose extensions in Settings → Index File Info → Content Settings and click Apply. Start the query with infile: followed by the text to find."))
         }
     }
 
@@ -180,7 +181,7 @@ struct RegexHelpView: View {
                     SyntaxNote(L10n.tr("Regex mode treats the query as a regular expression. Normal search syntax such as AND by space, !, grouping, wildcards, filters, and macros is not parsed in regex mode."))
                     SyntaxRow(L10n.tr("Search menu"), L10n.tr("Turn on regular expressions for the current search."))
                     SyntaxRow("regex:pattern", L10n.tr("Use regex for a single query without changing the menu option."))
-                    SyntaxNote(L10n.tr("The regex: prefix treats the rest of the query as the pattern, including spaces and |."))
+                    SyntaxNote(L10n.tr("An unquoted regex: pattern runs to the end of the query. Quote the pattern to add filters after it."))
                 }
 
                 SyntaxSection(title: L10n.tr("Common Regex Patterns")) {

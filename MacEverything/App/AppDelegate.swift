@@ -359,9 +359,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 enum SearchWindowSupport {
     static let windowIdentifier = NSUserInterfaceItemIdentifier("MacEverything.searchWindow")
     private static let centeredTitleIdentifier = NSUserInterfaceItemIdentifier("MacEverything.centeredTitle")
+    static let appTitle: String = {
+        guard let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !version.isEmpty else {
+            return "MacEverything"
+        }
+        return "MacEverything v\(version)"
+    }()
 
     static func isSearchWindow(_ window: NSWindow) -> Bool {
         window.identifier == windowIdentifier ||
+        window.title == appTitle ||
+        window.title.hasSuffix(" - \(appTitle)") ||
         window.title == "MacEverything" ||
         window.title.hasSuffix(" - MacEverything")
     }
@@ -389,11 +398,11 @@ enum SearchWindowSupport {
         }
 
         if let existing = titlebarView.subviews.first(where: { $0.identifier == centeredTitleIdentifier }) as? NSTextField {
-            existing.stringValue = "MacEverything"
+            existing.stringValue = appTitle
             return
         }
 
-        let label = NSTextField(labelWithString: "MacEverything")
+        let label = NSTextField(labelWithString: appTitle)
         label.identifier = centeredTitleIdentifier
         label.alignment = .center
         label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
@@ -415,12 +424,12 @@ enum SearchWindowSupport {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !compact.isEmpty else { return "MacEverything" }
+        guard !compact.isEmpty else { return appTitle }
 
         let maxTitleKeywordLength = 18
         let keyword = compact.count > maxTitleKeywordLength
             ? String(compact.prefix(maxTitleKeywordLength)) + "..."
             : compact
-        return "\(keyword) - MacEverything"
+        return "\(keyword) - \(appTitle)"
     }
 }

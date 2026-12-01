@@ -5,6 +5,7 @@
 #include <cctype>
 #include <algorithm>
 #include "QueryAST.h"
+#include "QueryNumber.h"
 
 /// Parse date filter arguments (dm:, dc:, da:) into structured time ranges.
 /// Fills node.op, node.numVal1 (start epoch), node.numVal2 (end epoch).
@@ -22,6 +23,8 @@ public:
     /// Uses RANGE op with numVal1=start, numVal2=end (both inclusive, epoch seconds).
     /// For comparisons (GT/LT/GE/LE), uses the corresponding CompareOp.
     static void parse(QueryNode& node, const std::string& arg) {
+        node.op = CompareOp::RANGE;
+        node.numVal1 = 1; node.numVal2 = 0;
         if (arg.empty()) return;
 
         // Check for range: A..B
@@ -31,6 +34,7 @@ public:
             std::string right = arg.substr(dotdot + 2);
             auto [ls, le] = parseDateExpr(left);
             auto [rs, re] = parseDateExpr(right);
+            if (ls > le || rs > re || ls > re) return;
             node.op = CompareOp::RANGE;
             node.numVal1 = static_cast<uint64_t>(ls);   // range start
             node.numVal2 = static_cast<uint64_t>(re);    // range end
@@ -56,6 +60,7 @@ public:
 
         std::string dateStr = arg.substr(valStart);
         auto [start, end] = parseDateExpr(dateStr);
+        if (start > end) return;
 
         if (cmpOp == CompareOp::GE || cmpOp == CompareOp::GT ||
             cmpOp == CompareOp::LE || cmpOp == CompareOp::LT) {
@@ -84,6 +89,11 @@ public:
     }
 
 private:
+    static time_t localEpoch(struct tm& value) {
+        // Recompute DST after every calendar change, including next-month ends.
+        value.tm_isdst = -1;
+        return mktime(&value);
+    }
     /// Returns {start_epoch, end_epoch} for a date expression.
     static std::pair<time_t, time_t> parseDateExpr(const std::string& expr) {
         std::string lower = me::toLower(expr);
@@ -114,9 +124,9 @@ private:
         struct tm t;
         localtime_r(&now, &t);
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-        time_t end = mktime(&t);
+        time_t end = localEpoch(t);
         return {start, end};
     }
 
@@ -126,9 +136,9 @@ private:
         localtime_r(&now, &t);
         t.tm_mday -= 1;
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t); // mktime normalizes
+        time_t start = localEpoch(t); // mktime normalizes
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-        time_t end = mktime(&t);
+        time_t end = localEpoch(t);
         return {start, end};
     }
 
@@ -139,10 +149,10 @@ private:
         int wday = t.tm_wday; // 0=Sun
         t.tm_mday -= wday;    // back to Sunday
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         t.tm_mday += 6; // Saturday
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-        time_t end = mktime(&t);
+        time_t end = localEpoch(t);
         return {start, end};
     }
 
@@ -153,10 +163,10 @@ private:
         int wday = t.tm_wday;
         t.tm_mday -= wday + 7; // back to last Sunday
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         t.tm_mday += 6;
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-        time_t end = mktime(&t);
+        time_t end = localEpoch(t);
         return {start, end};
     }
 
@@ -166,10 +176,10 @@ private:
         localtime_r(&now, &t);
         t.tm_mday = 1;
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         // End of month: go to 1st of next month - 1 second
         t.tm_mon += 1;
-        time_t nextMonth = mktime(&t);
+        time_t nextMonth = localEpoch(t);
         time_t end = nextMonth - 1;
         return {start, end};
     }
@@ -181,9 +191,9 @@ private:
         t.tm_mon -= 1;
         t.tm_mday = 1;
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         t.tm_mon += 1;
-        time_t nextMonth = mktime(&t);
+        time_t nextMonth = localEpoch(t);
         time_t end = nextMonth - 1;
         return {start, end};
     }
@@ -194,10 +204,10 @@ private:
         localtime_r(&now, &t);
         t.tm_mon = 0; t.tm_mday = 1;
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         t.tm_mon = 11; t.tm_mday = 31;
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-        time_t end = mktime(&t);
+        time_t end = localEpoch(t);
         return {start, end};
     }
 
@@ -208,10 +218,10 @@ private:
         t.tm_year -= 1;
         t.tm_mon = 0; t.tm_mday = 1;
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         t.tm_mon = 11; t.tm_mday = 31;
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-        time_t end = mktime(&t);
+        time_t end = localEpoch(t);
         return {start, end};
     }
 
@@ -224,9 +234,11 @@ private:
         while (numEnd < s.size() && std::isdigit(static_cast<unsigned char>(s[numEnd])))
             numEnd++;
 
-        if (numEnd == 0) return {0, 0};
+        if (numEnd == 0) return {1, 0};
 
-        int n = std::stoi(s.substr(0, numEnd));
+        auto count = me::queryUnsigned(std::string_view(s).substr(0, numEnd));
+        if (!count || *count == 0 || *count > 10000) return {1, 0};
+        const int n = static_cast<int>(*count);
         std::string unit = s.substr(numEnd);
 
         time_t now = ::time(nullptr);
@@ -242,62 +254,42 @@ private:
         } else if (unit == "years" || unit == "year") {
             t.tm_year -= n;
         } else {
-            return {0, 0};
+            return {1, 0};
         }
 
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-        time_t start = mktime(&t);
+        time_t start = localEpoch(t);
         return {start, now};
     }
 
     // ── ISO date parsing ──
     // Supports: YYYY, YYYY-MM, YYYY-MM-DD
     static std::pair<time_t, time_t> parseISODate(const std::string& s) {
-        if (s.size() < 4) return {0, 0};
-
-        // Check for YYYY-MM-DD
-        if (s.size() >= 10 && s[4] == '-' && s[7] == '-') {
-            int y = std::stoi(s.substr(0, 4));
-            int m = std::stoi(s.substr(5, 2));
-            int d = std::stoi(s.substr(8, 2));
-            struct tm t = {};
-            t.tm_year = y - 1900; t.tm_mon = m - 1; t.tm_mday = d;
-            t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-            t.tm_isdst = -1;
-            time_t start = mktime(&t);
-            t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-            time_t end = mktime(&t);
-            return {start, end};
+        if (s.size() != 4 && s.size() != 7 && s.size() != 10) return {1, 0};
+        auto year = me::queryUnsigned(std::string_view(s).substr(0, 4));
+        if (!year || *year < 1 || *year > 9999) return {1, 0};
+        unsigned month = 1, day = 1;
+        if (s.size() >= 7) {
+            auto value = me::queryUnsigned(std::string_view(s).substr(5, 2));
+            if (s[4] != '-' || !value || *value < 1 || *value > 12) return {1, 0};
+            month = static_cast<unsigned>(*value);
         }
-
-        // Check for YYYY-MM
-        if (s.size() >= 7 && s[4] == '-') {
-            int y = std::stoi(s.substr(0, 4));
-            int m = std::stoi(s.substr(5, 2));
-            struct tm t = {};
-            t.tm_year = y - 1900; t.tm_mon = m - 1; t.tm_mday = 1;
-            t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-            t.tm_isdst = -1;
-            time_t start = mktime(&t);
-            t.tm_mon += 1; // first of next month
-            time_t end = mktime(&t) - 1;
-            return {start, end};
+        if (s.size() == 10) {
+            auto value = me::queryUnsigned(std::string_view(s).substr(8, 2));
+            const bool leap = (*year % 4 == 0 && *year % 100 != 0) || *year % 400 == 0;
+            const unsigned days[] = {31, static_cast<unsigned>(leap ? 29 : 28), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+            if (s[7] != '-' || !value || *value < 1 || *value > days[month - 1]) return {1, 0};
+            day = static_cast<unsigned>(*value);
         }
-
-        // YYYY only
-        if (s.size() >= 4 && std::isdigit(static_cast<unsigned char>(s[0]))) {
-            int y = std::stoi(s.substr(0, 4));
-            struct tm t = {};
-            t.tm_year = y - 1900; t.tm_mon = 0; t.tm_mday = 1;
-            t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
-            t.tm_isdst = -1;
-            time_t start = mktime(&t);
-            t.tm_mon = 11; t.tm_mday = 31;
-            t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
-            time_t end = mktime(&t);
-            return {start, end};
-        }
-
-        return {0, 0};
+        struct tm t = {};
+        t.tm_year = static_cast<int>(*year) - 1900;
+        t.tm_mon = static_cast<int>(month) - 1;
+        t.tm_mday = static_cast<int>(day);
+        const time_t start = localEpoch(t);
+        if (s.size() == 4) ++t.tm_year;
+        else if (s.size() == 7) ++t.tm_mon;
+        else ++t.tm_mday;
+        const time_t end = localEpoch(t) - 1;
+        return {start, end};
     }
 };

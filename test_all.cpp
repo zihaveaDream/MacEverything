@@ -1,5 +1,5 @@
 // MacEverything — Full Test Suite + Performance Report
-// Compile: clang++ -std=c++20 -O2 -framework CoreServices MacEverything/Core/*.cpp test_all.cpp -o test_all
+// Compile: scripts/run-core-tests.sh (includes Objective-C++ volume discovery)
 // Run:     ./test_all [root_path]            (all tests, default root: /)
 //          ./test_all --fast                 (local fast tests; skips benchmarks/stress tests)
 //          ./test_all --slow [root_path]     (slow integration tests: 1, 4, 6)
@@ -101,6 +101,7 @@ namespace fs = std::filesystem;
 #include "tests/test_paged_persistence_v5.h"
 #include "tests/test_query_tokenizer.h"
 #include "tests/test_query_parser.h"
+#include "tests/test_query_boundaries.h"
 #include "tests/test_query_filters.h"
 #include "tests/test_query_date_filters.h"
 #include "tests/test_structured_query.h"
@@ -124,6 +125,13 @@ namespace fs = std::filesystem;
 #include "tests/test_fsevents_search_latency.h"
 #include "tests/test_scanner_config.h"
 #include "tests/test_rescan_data_loss.h"
+#include "tests/test_persistent_checkpoints.h"
+#include "tests/test_incremental_volume_safety.h"
+#include "tests/test_database_query.h"
+#include "tests/test_search_regressions.h"
+#include "tests/test_volume_indexes.h"
+#include "tests/test_index_storage_migration.h"
+#include "tests/test_persistence_recovery.h"
 #include "tests/test_startup_path_lookup.h"
 
 // ═══════════════════════════════════════════════════════
@@ -193,6 +201,9 @@ static void printUsage(const char* prog) {
     std::cout << "  76 (FSEvents search latency),\n";
     std::cout << "  77 (scanner config overrides),\n";
     std::cout << "  78 (batchRescanPrefix data-loss guard),\n";
+    std::cout << "  79 (durable checkpoints), 80 (incremental volume safety),\n";
+    std::cout << "  81 (multi-database queries), 82 (external volume indexes),\n";
+    std::cout << "  83 (legacy index migration), 84 (failed-write WAL recovery),\n";
     std::cout << "  85 (startup path lookup and WAL performance)\n";
 }
 
@@ -209,7 +220,7 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--fast") {
             explicitSelection = true;
             gSkipPerformanceTests = true;
-            selectedParts.insert({"3", "3b", "3c", "3d", "3e", "7", "7f", "8", "11", "13", "15", "16", "17", "18", "20", "25", "26", "29", "30", "31", "34", "35", "36", "37", "39", "40", "42", "45", "48", "50", "52", "54", "55", "56", "57", "59", "62", "63", "64", "65", "66", "67", "70", "72", "73", "74", "75", "77", "78", "85"});
+            selectedParts.insert({"3", "3b", "3c", "3d", "3e", "7", "7f", "8", "11", "13", "15", "16", "17", "18", "20", "25", "26", "29", "30", "31", "34", "35", "36", "37", "39", "40", "42", "45", "48", "50", "52", "54", "55", "56", "57", "59", "62", "63", "64", "65", "66", "67", "70", "72", "73", "74", "75", "77", "78", "79", "80", "81", "82", "83", "84", "85"});
         } else if (arg == "--bench") {
             explicitSelection = true;
             selectedParts.insert({"44", "46"});
@@ -235,7 +246,7 @@ int main(int argc, char* argv[]) {
 
     // If no explicit selection, run all parts
     if (!explicitSelection) {
-        selectedParts = {"1", "3", "3b", "3c", "3d", "3e", "4", "5", "6", "7", "7b", "7c", "7d", "7e", "7f", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "73", "74", "76", "77", "78", "85"};
+        selectedParts = {"1", "3", "3b", "3c", "3d", "3e", "4", "5", "6", "7", "7b", "7c", "7d", "7e", "7f", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "73", "74", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85"};
     }
 
     // Validate root path if scan test is selected
@@ -320,7 +331,14 @@ int main(int argc, char* argv[]) {
     if (selectedParts.count("52")) runLowerPathPoolTests();
     if (selectedParts.count("53")) runPagedPersistenceV5Tests();
     if (selectedParts.count("54")) runQueryTokenizerTests();
-    if (selectedParts.count("55")) runQueryParserTests();
+    if (selectedParts.count("55")) {
+        runQueryParserTests();
+        runQueryBoundaryTests();
+        runHttpFramingTests();
+        runSearchRegressionTests();
+        runHttpLifecycleRegressionTests();
+        runContentScopeRegressionTests();
+    }
     if (selectedParts.count("56")) runQueryFilterTests();
     if (selectedParts.count("57")) runQueryDateFilterTests();
     if (selectedParts.count("58")) runStructuredQueryTests();
@@ -344,6 +362,12 @@ int main(int argc, char* argv[]) {
     if (selectedParts.count("76")) runFSEventsSearchLatencyTest();
     if (selectedParts.count("77")) runScannerConfigTests();
     if (selectedParts.count("78")) runRescanDataLossTests();
+    if (selectedParts.count("79")) runPersistentCheckpointTests();
+    if (selectedParts.count("80")) runIncrementalVolumeSafetyTests();
+    if (selectedParts.count("81")) runDatabaseQueryTests();
+    if (selectedParts.count("82")) runVolumeIndexTests();
+    if (selectedParts.count("83")) runIndexStorageMigrationTests();
+    if (selectedParts.count("84")) runPersistenceRecoveryTests();
     if (selectedParts.count("85")) runStartupPathLookupTests();
 
     // ── Final Summary ──

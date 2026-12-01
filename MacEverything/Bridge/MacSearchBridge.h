@@ -9,11 +9,25 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint8_t type;      // 1=file, 2=dir, 3=symlink, 4=other
 @property (nonatomic, readonly) uint64_t size;
 @property (nonatomic, readonly) time_t modTime;
+@property (nonatomic, readonly) NSString *databaseID;
+@property (nonatomic, readonly) NSString *databaseName;
+@property (nonatomic, readonly) BOOL online;
 - (instancetype)initWithName:(NSString *)name
                         path:(NSString *)path
                         type:(uint8_t)type
                         size:(uint64_t)size
                      modTime:(time_t)modTime;
+@end
+
+/// One independently persisted disk index, including disks currently unplugged.
+@interface MEIndexDatabase : NSObject
+@property (nonatomic, readonly) NSString *identifier;
+@property (nonatomic, readonly) NSString *name;
+@property (nonatomic, readonly) NSString *mountPath;
+@property (nonatomic, readonly) NSString *imagePath;
+@property (nonatomic, readonly) BOOL online;
+@property (nonatomic, readonly) uint32_t recordCount;
+@property (nonatomic, readonly) BOOL syncing;
 @end
 
 /// Lightweight wrapper exposing a content search result to Swift.
@@ -102,6 +116,20 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// P-4: Return most recently modified files as results directly.
 - (NSArray<MEFileResult *> *)recentResults:(uint32_t)count;
+
+/// Empty databaseID searches every database; "local" searches this Mac.
+- (NSArray<MEIndexDatabase *> *)indexDatabases;
+/// Permanently delete a disconnected removable-volume database. The local or
+/// currently mounted database is rejected. Completion runs on the main queue.
+- (void)deleteIndexDatabase:(NSString *)databaseID
+                 completion:(void (^)(BOOL success))completion;
+/// Validate the actual mount identity before opening a cached result.
+- (BOOL)isDatabaseAvailable:(NSString *)databaseID;
+- (NSArray<MEFileResult *> *)queryResults:(NSString *)keyword
+                              maxResults:(uint32_t)maxResults
+                               sessionId:(uint64_t)sessionId
+                              databaseID:(NSString *)databaseID;
+- (NSArray<MEFileResult *> *)recentResults:(uint32_t)count databaseID:(NSString *)databaseID;
 
 /// Parse a query string and return highlight hints extracted from the AST.
 - (NSArray<MEHighlightHint *> *)parseHighlightHints:(NSString *)query;

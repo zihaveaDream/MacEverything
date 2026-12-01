@@ -35,6 +35,18 @@ static void testIndexWalDirtyFlag() {
         check(wal.append(WALOp::Remove, "/tmp/test.txt"), "WAL append remove");
         check(wal.isDirty(), "WAL should be dirty after second append");
 
+        // Startup batching must become durable as soon as the bounded mode ends.
+        wal.setBufferedWrites(true);
+        FileRecord buffered;
+        buffered.name = "buffered.txt";
+        buffered.path = "/tmp";
+        buffered.type = 1;
+        check(wal.append(WALOp::Add, "/tmp/buffered.txt", buffered), "WAL buffered append");
+        wal.setBufferedWrites(false);
+        auto durable = IndexWAL::readAll(walPath);
+        check(durable.size() == 3 && durable.back().fullPath == "/tmp/buffered.txt",
+              "ending WAL buffered writes flushes every entry");
+
         wal.close();
     }
 

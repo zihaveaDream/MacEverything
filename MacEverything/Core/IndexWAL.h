@@ -31,7 +31,8 @@ public:
     bool open(const std::string& walPath);
 
     /// Append a mutation entry. Thread-safe.
-    /// Data is flushed to OS buffers but fsync is deferred (batched).
+    /// Data is flushed to OS buffers unless buffered startup writes are enabled;
+    /// fsync is deferred in either mode.
     bool append(WALOp op, const std::string& fullPath, const FileRecord& record = {});
 
     /// Force fsync to disk. Call when you need durability guarantees.
@@ -49,6 +50,10 @@ public:
 
     /// Set the number of entries between automatic fsyncs (0 = never auto-fsync).
     void setSyncInterval(uint64_t entries) { syncInterval_ = entries; }
+
+    /// Batch a bounded startup reconciliation without fflush per record. Turning
+    /// buffering off flushes and fsyncs all pending data before returning.
+    void setBufferedWrites(bool enabled);
 
     /// Current WAL file size in bytes.
     size_t currentSize() const { return currentSize_; }
@@ -80,6 +85,7 @@ private:
     uint64_t entryCount_ = 0;
     uint64_t unflushedCount_ = 0;
     uint64_t syncInterval_ = 64;  // fsync every 64 entries by default
+    bool bufferedWrites_ = false;
     size_t currentSize_ = 0;
     std::atomic<bool> dirty_{false};
     std::mutex mutex_;

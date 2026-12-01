@@ -8,6 +8,7 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include "DatabaseQuery.h"
 
 class SearchEngine;
 class ContentIndex;
@@ -21,6 +22,7 @@ public:
         std::function<void(const std::vector<std::string>&, uint64_t)> onSetContentConfig;
         std::function<std::vector<std::string>()> onGetContentExtensions;
         std::function<uint64_t()> onGetContentMaxFileSize;
+        std::function<std::vector<IndexDatabaseSource>()> onGetDatabases;
     };
 
     HttpServer() = default;
@@ -58,6 +60,7 @@ private:
     std::string handleContentSearch(const std::unordered_map<std::string, std::string>& params);
     std::string handleRecent(const std::unordered_map<std::string, std::string>& params);
     std::string handleStatus();
+    std::string handleDatabases();
     std::string handleMemory();
     std::string handleHealth();
 
@@ -69,6 +72,7 @@ private:
 
     std::string jsonResponse(int status, const std::string& body);
     std::string errorResponse(int status, const std::string& message);
+    std::vector<IndexDatabaseSource> databaseSources();
 
     EngineGetter getEngine_;
     ContentIndexGetter getContentIndex_;
@@ -78,5 +82,9 @@ private:
     uint16_t port_{0};
     std::thread acceptThread_;
     std::mutex connectionThreadsMutex_;
-    std::vector<std::thread> connectionThreads_;
+    struct ConnectionWorker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> finished;
+    };
+    std::vector<ConnectionWorker> connectionThreads_;
 };

@@ -7,7 +7,7 @@ struct MacEverythingApp: App {
     @StateObject private var searchOptions = SearchOptions.shared
 
     var body: some Scene {
-        WindowGroup("MacEverything", id: "search") {
+        WindowGroup(SearchWindowSupport.appTitle, id: "search") {
             TabbedSearchView()
         }
         .windowStyle(.titleBar)
@@ -135,32 +135,25 @@ extension Notification.Name {
     static let searchServiceDidRefresh = Notification.Name("searchServiceDidRefresh")
     static let newSearchTab = Notification.Name("newSearchTab")
     static let closeSearchTab = Notification.Name("closeSearchTab")
-    static let tabSearchTextChanged = Notification.Name("tabSearchTextChanged")
     static let copySelectedPath = Notification.Name("copySelectedPath")
     static let toggleFindbar = Notification.Name("toggleFindbar")
-}
-
-// MARK: - Tab environment
-
-private struct TabIDKey: EnvironmentKey {
-    static let defaultValue: UUID? = nil
-}
-
-extension EnvironmentValues {
-    var tabID: UUID? {
-        get { self[TabIDKey.self] }
-        set { self[TabIDKey.self] = newValue }
-    }
 }
 
 // MARK: - In-window tabs
 
 /// One in-window query tab. The `id` is stable for the lifetime of the tab so
-/// its `ContentView` (and that view's own `SearchViewModel`) is kept alive
-/// across tab switches.
-struct TabItem: Identifiable, Equatable {
+/// its view and search model are kept alive across tab switches. The title is
+/// derived from that same model, with no separate notification-driven copy.
+@MainActor
+struct TabItem: Identifiable {
     let id = UUID()
-    var title: String
+    let viewModel: SearchViewModel
+
+    init(viewModel: SearchViewModel? = nil) {
+        self.viewModel = viewModel ?? SearchViewModel()
+    }
+
+    var title: String { viewModel.tabTitle }
 }
 
 /// Container that hosts a row of tabs, each backed by its own live
@@ -171,7 +164,7 @@ struct TabItem: Identifiable, Equatable {
 /// in memory at once; this is the expected and accepted tradeoff. The shared
 /// index lives in `SearchServiceModel.shared`, so multiple viewModels are safe.
 struct TabbedSearchView: View {
-    @State private var tabs: [TabItem] = [TabItem(title: L10n.tr("New Tab"))]
+    @State private var tabs: [TabItem] = [TabItem()]
     @State private var selectedTabID: UUID?
     @State private var hostWindow: NSWindow?
     @State private var lastCloseTabCommandAt = Date.distantPast
@@ -205,11 +198,11 @@ struct TabbedSearchView: View {
             // than removing them, so their state survives switching.
             ZStack {
                 ForEach(tabs) { tab in
-                    ContentView()
-                        .environment(\.tabID, tab.id)
+                    ContentView(viewModel: tab.viewModel, isSelected: tab.id == selectedTabID)
                         .id(tab.id)
                         .opacity(tab.id == selectedTabID ? 1 : 0)
                         .allowsHitTesting(tab.id == selectedTabID)
+                        .accessibilityHidden(tab.id != selectedTabID)
                         .zIndex(tab.id == selectedTabID ? 1 : 0)
                 }
             }
@@ -228,16 +221,6 @@ struct TabbedSearchView: View {
             guard isKeyWindow else { return }
             closeSelectedTab()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .tabSearchTextChanged)) { notification in
-            guard let userInfo = notification.userInfo,
-                  let tabID = userInfo["tabID"] as? UUID,
-                  let searchText = userInfo["searchText"] as? String else { return }
-            guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return }
-            let newTitle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            tabs[index].title = newTitle.isEmpty
-                ? L10n.tr("New Tab")
-                : (newTitle.count > 24 ? String(newTitle.prefix(24)) + "..." : newTitle)
-        }
     }
 
     private var isKeyWindow: Bool {
@@ -246,7 +229,7 @@ struct TabbedSearchView: View {
     }
 
     private func addTab() {
-        let tab = TabItem(title: L10n.tr("New Tab"))
+        let tab = TabItem()
         tabs.append(tab)
         selectedTabID = tab.id
     }
@@ -262,7 +245,7 @@ struct TabbedSearchView: View {
     private func closeTab(id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         if tabs.count <= 1 {
-            let fresh = TabItem(title: L10n.tr("New Tab"))
+            let fresh = TabItem()
             tabs = [fresh]
             selectedTabID = fresh.id
             return
@@ -332,7 +315,7 @@ private struct TabBarView: View {
             ForEach(tabs) { tab in
                 let tabIndex = tabs.firstIndex(where: { $0.id == tab.id }) ?? 0
                 TabBarItem(
-                    title: tab.title,
+                    viewModel: tab.viewModel,
                     isSelected: tab.id == selectedTabID,
                     showClose: tabs.count > 1,
                     onSelect: { onSelect(tab.id) },
@@ -393,7 +376,7 @@ private struct TabBarView: View {
 }
 
 private struct TabBarItem: View {
-    let title: String
+    @ObservedObject var viewModel: SearchViewModel
     let isSelected: Bool
     let showClose: Bool
     let onSelect: () -> Void
@@ -403,10 +386,11 @@ private struct TabBarItem: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(title)
+            Text(viewModel.tabTitle)
                 .font(.system(size: 12))
                 .foregroundColor(isSelected ? .primary : .secondary)
                 .lineLimit(1)
+                .accessibilityIdentifier("searchTabTitle")
 
             if showClose {
                 Button(action: onClose) {
@@ -432,6 +416,7 @@ private struct TabBarItem: View {
         .contentShape(Rectangle())
         .simultaneousGesture(TapGesture().onEnded { onSelect() })
         .onHover { isHovering = $0 }
+        .accessibilityElement(children: .contain)
     }
 }
 

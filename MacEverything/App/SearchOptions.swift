@@ -41,25 +41,14 @@ class SearchOptions: ObservableObject {
     /// Build query string with prefixes for the C++ engine
     func buildQuery(_ keyword: String) -> String {
         guard !keyword.isEmpty else { return keyword }
-        let expanded = expandMacros(keyword)
-        var prefix = ""
-        if isRegex { prefix += "regex:" }
-        if isCaseSensitive { prefix += "case:" }
-        if isWholeWord { prefix += "ww:" }
-        if isMatchFilename { prefix += "wfn:" }
-        return prefix + expanded
+        let expanded = isRegex ? keyword : expandMacros(keyword)
+        return SearchInput.applyingMatchOptions(to: expanded, regex: isRegex,
+            caseSensitive: isCaseSensitive, wholeWord: isWholeWord, wholeFilename: isMatchFilename)
     }
 
     /// Expand user-defined search macros (e.g., "mycode:" → "ext:swift;py;go")
     private func expandMacros(_ query: String) -> String {
-        let macros = AppSettings.shared.searchMacros
-        guard !macros.isEmpty else { return query }
-        var result = query
-        for (name, expansion) in macros {
-            let token = name.hasSuffix(":") ? name : name + ":"
-            result = result.replacingOccurrences(of: token, with: expansion)
-        }
-        return result
+        SearchInput.expandMacros(query, macros: AppSettings.shared.searchMacros)
     }
 }
 
@@ -89,6 +78,8 @@ struct SearchOptionBadges: View {
         }
         .buttonStyle(.plain)
         .help(badgeHelp(text))
+        .accessibilityLabel(badgeHelp(text))
+        .accessibilityValue(isOn ? L10n.tr("On") : L10n.tr("Off"))
     }
 
     private func badgeHelp(_ text: String) -> String {

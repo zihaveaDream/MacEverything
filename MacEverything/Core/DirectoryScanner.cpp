@@ -125,26 +125,36 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
     stats_.otherCount.store(0, std::memory_order_relaxed);
     stats_.errorCount.store(0, std::memory_order_relaxed);
 
-    rootDevId_ = 0;
+    rootIdentities_.clear();
+    failedPaths_.clear();
 
     unsigned numThreads = std::thread::hardware_concurrency();
     if (numThreads < 4) numThreads = 4;
     if (numThreads > 32) numThreads = 32;
+    if (config_.maxThreads > 0) numThreads = std::max(1u, std::min(numThreads, config_.maxThreads));
 
     LOG_INFO("Scanner", "Scanning from " << rootPaths.size() << " root(s)"
         << " (using " << numThreads << " threads)");
 
     threadResults_.resize(numThreads);
     for (auto& v : threadResults_) {
-        v.reserve(50000);
+        v.reserve(4096);
     }
 
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
         for (const auto& rootPath : roots) {
             struct stat rootStat;
-            if (stat(rootPath.c_str(), &rootStat) != 0) continue;
-            if (!S_ISDIR(rootStat.st_mode)) continue;
+            bool hardExcluded = false;
+            for (const auto& excluded : config_.hardExcludedPaths) {
+                if (pathContainsOrEquals(excluded, rootPath)) { hardExcluded = true; break; }
+            }
+            if (hardExcluded) continue;
+            if (stat(rootPath.c_str(), &rootStat) != 0 || !S_ISDIR(rootStat.st_mode)) {
+                recordFailure(rootPath);
+                continue;
+            }
+            rootIdentities_.push_back({rootPath, {rootStat.st_dev, rootStat.st_ino}});
             if (!tryVisitDirectory(rootStat.st_dev, rootStat.st_ino)) continue;
             workQueue_.push(rootPath);
         }
@@ -160,6 +170,14 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
 
     for (auto& t : threads) {
         t.join();
+    }
+    // A mount can disappear or be replaced while enumeration is running.
+    for (const auto& root : rootIdentities_) {
+        struct stat current;
+        if (stat(root.first.c_str(), &current) != 0 ||
+            current.st_dev != root.second.dev || current.st_ino != root.second.ino) {
+            recordFailure(root.first);
+        }
     }
 }
 
@@ -189,11 +207,11 @@ void DirectoryScanner::workerThread(int threadIndex) {
             std::unique_lock<std::mutex> lock(queueMutex_);
             queueCV_.wait(lock, [this] {
                 return !workQueue_.empty()
-                    || cancelled_.load(std::memory_order_relaxed)
+                    || isCancelled()
                     || (activeTasks_.load(std::memory_order_acquire) == 0 && workQueue_.empty());
             });
 
-            if (cancelled_.load(std::memory_order_relaxed)) {
+            if (isCancelled()) {
                 done_ = true;
                 queueCV_.notify_all();
                 return;
@@ -225,15 +243,17 @@ void DirectoryScanner::workerThread(int threadIndex) {
 }
 
 void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, int threadIndex) {
-    if (cancelled_.load(std::memory_order_relaxed)) return;
+    if (isCancelled()) return;
 
     int dirfd = open(dirPath.c_str(), O_RDONLY | O_DIRECTORY);
     if (dirfd < 0) {
-        if (errno == EACCES || errno == EPERM) {
-            stats_.errorCount.fetch_add(1, std::memory_order_relaxed);
-        } else if (errno != ENOENT && errno != ENOTDIR) {
-            stats_.errorCount.fetch_add(1, std::memory_order_relaxed);
-        }
+        recordFailure(dirPath);
+        return;
+    }
+    struct stat opened;
+    if (fstat(dirfd, &opened) != 0 || !isAllowedDevice(dirPath, opened.st_dev)) {
+        recordFailure(dirPath);
+        close(dirfd);
         return;
     }
 
@@ -256,14 +276,12 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
     std::vector<std::string> pendingDirs;
 
     for (;;) {
-        if (cancelled_.load(std::memory_order_relaxed)) break;
+        if (isCancelled()) break;
 
         int retcount = getattrlistbulk(dirfd, &attrList, buffer, ATTR_BUF_SIZE, FSOPT_NOFOLLOW);
 
         if (retcount == -1) {
-            if (errno == EACCES || errno == EPERM) {
-                stats_.errorCount.fetch_add(1, std::memory_order_relaxed);
-            }
+            recordFailure(dirPath);
             break;
         }
         if (retcount == 0) {
@@ -315,24 +333,25 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                 field += sizeof(fsobj_type_t);
             }
 
-            // 7. Creation time (ATTR_CMN_CRTIME = 0x100)
+            // 7. Creation time (ATTR_CMN_CRTIME = 0x200)
             struct timespec crtime = {};
             if (returned.commonattr & ATTR_CMN_CRTIME) {
                 memcpy(&crtime, field, sizeof(struct timespec));
                 field += sizeof(struct timespec);
             }
 
-            // 8. Access time (ATTR_CMN_ACCTIME = 0x200)
-            struct timespec acctime = {};
-            if (returned.commonattr & ATTR_CMN_ACCTIME) {
-                memcpy(&acctime, field, sizeof(struct timespec));
-                field += sizeof(struct timespec);
-            }
-
-            // 9. Modification time (ATTR_CMN_MODTIME = 0x400)
+            // getattrlistbulk packs common attributes in increasing bit order.
+            // 8. Modification time (ATTR_CMN_MODTIME = 0x400)
             struct timespec modtime = {};
             if (returned.commonattr & ATTR_CMN_MODTIME) {
                 memcpy(&modtime, field, sizeof(struct timespec));
+                field += sizeof(struct timespec);
+            }
+
+            // 9. Access time (ATTR_CMN_ACCTIME = 0x1000)
+            struct timespec acctime = {};
+            if (returned.commonattr & ATTR_CMN_ACCTIME) {
+                memcpy(&acctime, field, sizeof(struct timespec));
                 field += sizeof(struct timespec);
             }
 
@@ -352,6 +371,8 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
 
             // Skip entries with errors
             if (error != 0) {
+                // A failed entry may omit its name; retain this entire directory.
+                recordFailure(dirPath);
                 entry = nextEntry;
                 continue;
             }
@@ -375,7 +396,10 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
             if (objtype == VDIR) {
                 // Skip cross-mount directories (autofs, devfs, NFS, etc.)
                 // These can block indefinitely on open() or produce irrelevant results.
-                if (rootDevId_ != 0 && devid != rootDevId_) {
+                if (!isAllowedDevice(childPath, devid)) {
+                    // A nested mount hides the original directory contents; absence
+                    // from this scan does not mean those cached records were deleted.
+                    recordFailure(childPath);
                     entry = nextEntry;
                     continue;
                 }
@@ -454,6 +478,9 @@ bool DirectoryScanner::tryVisitDirectory(dev_t dev, uint64_t ino) {
 bool DirectoryScanner::shouldExclude(const std::string& fullPath,
                                      const std::string& name,
                                      bool isDirectory) const {
+    for (const auto& excluded : config_.hardExcludedPaths) {
+        if (pathContainsOrEquals(excluded, fullPath)) return true;
+    }
     if (!config_.includeHidden && !name.empty() && name[0] == '.') {
         return true;
     }
@@ -485,4 +512,35 @@ bool DirectoryScanner::shouldExclude(const std::string& fullPath,
     }
 
     return false;
+}
+
+void DirectoryScanner::recordFailure(const std::string& path) {
+    stats_.errorCount.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(failureMutex_);
+    if (std::find(failedPaths_.begin(), failedPaths_.end(), path) == failedPaths_.end()) {
+        failedPaths_.push_back(path);
+    }
+}
+
+bool DirectoryScanner::isAllowedDevice(const std::string& path, dev_t device) const {
+    if (!config_.restrictToRootDevice) return true;
+    const std::pair<std::string, InodeKey>* closest = nullptr;
+    for (const auto& root : rootIdentities_) {
+        if (pathContainsOrEquals(root.first, path) &&
+            (!closest || root.first.size() > closest->first.size())) closest = &root;
+    }
+    return closest && closest->second.dev == device;
+}
+
+bool DirectoryScanner::wasPathScannedSuccessfully(const std::string& path) const {
+    if (isCancelled()) return false;
+    bool insideRoot = false;
+    for (const auto& root : rootIdentities_) {
+        if (pathContainsOrEquals(root.first, path)) { insideRoot = true; break; }
+    }
+    if (!insideRoot) return false;
+    for (const auto& failure : failedPaths_) {
+        if (pathContainsOrEquals(failure, path)) return false;
+    }
+    return true;
 }

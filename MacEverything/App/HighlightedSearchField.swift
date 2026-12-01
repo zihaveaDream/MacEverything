@@ -165,7 +165,8 @@ struct HighlightedSearchField: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String = ""
     var ghostSuggestion: String?
-    var isFocused: FocusState<Bool>.Binding
+    var isFocused: Binding<Bool>
+    var acceptsFocus = true
     var onTab: (() -> Bool)?
     var onSubmit: (() -> Void)?
     var onF2: (() -> Void)?
@@ -214,6 +215,7 @@ struct HighlightedSearchField: NSViewRepresentable {
         textView.onCmdDelete = context.coordinator.handleCmdDelete
         textView.onArrowDown = context.coordinator.handleArrowDown
         textView.onEscape = context.coordinator.handleEscape
+        textView.onFocusChange = context.coordinator.synchronizeFocus
 
         // Placeholder
         textView.placeholderString = placeholder
@@ -233,7 +235,7 @@ struct HighlightedSearchField: NSViewRepresentable {
             context.coordinator.isUpdatingFromSwiftUI = true
             textView.string = text
             context.coordinator.applyHighlighting(textView)
-            let newLen = textView.string.count
+            let newLen = (textView.string as NSString).length
             textView.selectedRanges = [NSValue(range: NSRange(location: newLen, length: 0))]
             context.coordinator.isUpdatingFromSwiftUI = false
         }
@@ -249,9 +251,8 @@ struct HighlightedSearchField: NSViewRepresentable {
         }
 
         // Handle focus
-        if isFocused.wrappedValue && textView.window != nil && textView.window?.firstResponder !== textView {
-            textView.window?.makeFirstResponder(textView)
-        }
+        textView.focusRequested = acceptsFocus && isFocused.wrappedValue
+        textView.focusIfRequested()
     }
 
     // MARK: - Coordinator
@@ -274,11 +275,17 @@ struct HighlightedSearchField: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            // Keep focus state in sync
-            if let textView = notification.object as? NSTextView {
-                let isFocused = textView.window?.firstResponder === textView
-                if parent.isFocused.wrappedValue != isFocused {
-                    parent.isFocused.wrappedValue = isFocused
+            synchronizeFocus()
+        }
+
+        func synchronizeFocus() {
+            // AppKit can change responders during updateNSView. Publish the
+            // final focus state on the next turn, outside SwiftUI's update.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let textView = self.textView else { return }
+                let focused = textView.window?.firstResponder === textView
+                if self.parent.isFocused.wrappedValue != focused {
+                    self.parent.isFocused.wrappedValue = focused
                 }
             }
         }
@@ -350,6 +357,38 @@ struct HighlightedSearchField: NSViewRepresentable {
 // MARK: - Custom NSTextView subclass for Tab key handling
 
 class HighlightedNSTextView: NSTextView {
+    var focusRequested = false
+    var onFocusChange: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { onFocusChange?() }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted {
+            focusRequested = false
+            onFocusChange?()
+        }
+        return accepted
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // A new tab's update can precede attachment to its window. Retry once
+        // attached, checking the latest request so hidden tabs cannot take focus.
+        DispatchQueue.main.async { [weak self] in
+            self?.focusIfRequested()
+        }
+    }
+
+    func focusIfRequested() {
+        guard focusRequested, let window, window.firstResponder !== self else { return }
+        window.makeFirstResponder(self)
+    }
+
     var onTabKey: (() -> Bool)?
     var onSubmit: (() -> Void)?
     var onF2: (() -> Void)?

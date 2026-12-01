@@ -1163,11 +1163,32 @@ void SearchEngine::detachWAL() {
 
 std::vector<uint32_t> SearchEngine::recentIndices(uint32_t count) const {
     std::shared_lock lock(mutex_);
+    count = std::min(count, liveCount_.load(std::memory_order_relaxed));
     std::vector<uint32_t> result;
-    uint32_t n = std::min(count, static_cast<uint32_t>(recentCache_.size()));
-    result.reserve(n);
+    result.reserve(count);
+    if (count > recentCache_.size()) {
+        // Keep the small default query cached. Larger user-selected limits use
+        // a bounded heap, without copying or sorting the entire file index.
+        std::vector<RecentEntry> newest;
+        newest.reserve(count);
+        for (size_t i = 0; i < types_.size(); ++i) {
+            if (types_[i] == 0) continue;
+            RecentEntry entry{static_cast<time_t>(modTimes_[i]), static_cast<uint32_t>(i)};
+            if (newest.size() < count) {
+                newest.push_back(entry);
+                std::push_heap(newest.begin(), newest.end());
+            } else if (entry < newest.front()) {
+                std::pop_heap(newest.begin(), newest.end());
+                newest.back() = entry;
+                std::push_heap(newest.begin(), newest.end());
+            }
+        }
+        std::sort_heap(newest.begin(), newest.end());
+        for (const auto& entry : newest) result.push_back(entry.index);
+        return result;
+    }
     auto it = recentCache_.begin();
-    for (uint32_t i = 0; i < n; ++i, ++it) {
+    for (uint32_t i = 0; i < count; ++i, ++it) {
         result.push_back(it->index);
     }
     return result;
@@ -1177,23 +1198,21 @@ std::set<SearchEngine::RecentEntry>
 SearchEngine::buildRecentCacheFromData(const std::vector<uint8_t>& types,
                                        const std::vector<int64_t>& modTimes,
                                        uint32_t cacheSize) {
-    struct TimePair { time_t modTime; uint32_t index; };
-    std::vector<TimePair> pairs;
-    pairs.reserve(types.size());
+    std::vector<RecentEntry> newest;
+    newest.reserve(cacheSize);
     for (size_t i = 0; i < types.size(); i++) {
         if (types[i] == 0) continue;
-        pairs.push_back({static_cast<time_t>(modTimes[i]), static_cast<uint32_t>(i)});
-    }
-    std::set<RecentEntry> cache;
-    size_t k = std::min(pairs.size(), static_cast<size_t>(cacheSize));
-    if (k > 0) {
-        std::partial_sort(pairs.begin(), pairs.begin() + k, pairs.end(),
-                          [](const TimePair& a, const TimePair& b) { return a.modTime > b.modTime; });
-        for (size_t i = 0; i < k; i++) {
-            cache.insert({pairs[i].modTime, pairs[i].index});
+        RecentEntry entry{static_cast<time_t>(modTimes[i]), static_cast<uint32_t>(i)};
+        if (newest.size() < cacheSize) {
+            newest.push_back(entry);
+            std::push_heap(newest.begin(), newest.end());
+        } else if (!newest.empty() && entry < newest.front()) {
+            std::pop_heap(newest.begin(), newest.end());
+            newest.back() = entry;
+            std::push_heap(newest.begin(), newest.end());
         }
     }
-    return cache;
+    return {newest.begin(), newest.end()};
 }
 
 void SearchEngine::rebuildRecentCache() {

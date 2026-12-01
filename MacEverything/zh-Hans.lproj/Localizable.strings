@@ -233,7 +233,7 @@
 "Example: <hello | world> .txt" = "示例：<hello | world> .txt";
 "Wildcards / Glob" = "通配符 / Glob";
 "Zero or more characters" = "零个或多个字符";
-"Exactly one character" = "恰好一个字符";
+"Matches part1.txt or partA.txt" = "可匹配 part1.txt 或 partA.txt";
 "Files ending with .txt" = "以 .txt 结尾的文件";
 "Files starting with test" = "以 test 开头的文件";
 "All" = "全部";
@@ -249,8 +249,8 @@
 "Path filter" = "路径筛选";
 "Filter by path..." = "按路径筛选...";
 "Files containing keyword" = "包含 keyword 的文件";
-"ECMAScript regex (case-insensitive)" = "ECMAScript 正则表达式（不区分大小写）";
-"Example: regex:^test  regex:\\.cpp$" = "示例：regex:^test  regex:\\.cpp$";
+"RE2 regular expression, case-insensitive by default" = "使用 RE2 正则表达式，默认忽略大小写";
+"Quote the pattern to add a filter after it" = "将正则表达式放在引号内，即可在后面添加筛选条件";
 "Extension Filter" = "扩展名过滤";
 "Files with .cpp extension" = ".cpp 扩展名文件";
 "Multiple extensions (semicolon-separated)" = "多个扩展名（用分号分隔）";
@@ -268,7 +268,7 @@
 "Path Filter" = "路径过滤";
 "Path contains keyword" = "路径包含 keyword";
 "Path does not contain keyword" = "路径不包含 keyword";
-"Immediate parent matches" = "直接父文件夹匹配";
+"Direct children of /usr/local" = "查找直接位于 /usr/local 下的文件和文件夹";
 "Directory depth less than 3" = "目录深度小于 3";
 "Directory depth greater than 5" = "目录深度大于 5";
 "Date Filter" = "日期过滤";
@@ -284,14 +284,14 @@
 "Modified between Jan and Jun 2024" = "2024 年 1 月到 6 月之间修改";
 "Also: datemodified:  datecreated:  dateaccessed:" = "也可使用：datemodified:  datecreated:  dateaccessed:";
 "Name Length Filter" = "文件名长度过滤";
-"Filename longer than 10 chars" = "文件名长于 10 个字符";
-"Filename shorter than 5 chars" = "文件名短于 5 个字符";
-"Filename at least 8 chars" = "文件名至少 8 个字符";
+"Filename longer than 10 UTF-8 bytes" = "文件名的 UTF-8 长度超过 10 字节";
+"Filename shorter than 5 UTF-8 bytes" = "文件名的 UTF-8 长度少于 5 字节";
+"Filename at least 8 UTF-8 bytes long" = "文件名的 UTF-8 长度至少为 8 字节";
 "Match Modifiers" = "匹配修饰符";
 "Force case-sensitive match" = "强制区分大小写匹配";
 "Force case-insensitive match" = "强制不区分大小写匹配";
 "Whole word match" = "全词匹配";
-"Whole filename match (without extension)" = "完整文件名匹配（不含扩展名）";
+"Match the entire filename, including its extension" = "匹配完整文件名，包含扩展名";
 "Aliases: wholeword:  wholefilename:" = "别名：wholeword:  wholefilename:";
 "File Type Macros" = "文件类型宏";
 "Structured Path Query" = "结构化路径查询";
@@ -301,7 +301,8 @@
 "Non-adjacent: abc and def with gaps" = "非相邻：abc 与 def 之间可有间隔";
 "Path segments are matched right-to-left" = "路径片段从右向左匹配";
 "Content Search" = "内容搜索";
-"Search file contents for keyword" = "搜索包含 keyword 的文件内容";
+"Find TODO in indexed local text files" = "在已索引的本机文本文件中查找 TODO";
+"Choose extensions in Settings → Index File Info → Content Settings and click Apply. Start the query with infile: followed by the text to find." = "在「设置 → 索引文件信息 → 内容设置」添加扩展名并点「应用」。查询以 infile: 开头，后面输入要查找的原文。";
 "Tilde Expansion" = "波浪号展开";
 "Expands ~ to your home directory" = "将 ~ 展开为你的主目录";
 "Glob in home directory" = "在主目录中使用 Glob";
@@ -311,7 +312,7 @@
 "Search menu" = "“搜索”菜单";
 "Turn on regular expressions for the current search." = "为当前搜索开启正则表达式。";
 "Use regex for a single query without changing the menu option." = "仅对当前查询使用正则，不改变菜单选项。";
-"The regex: prefix treats the rest of the query as the pattern, including spaces and |." = "regex: 前缀会把后续整段查询作为模式处理，包括空格和 |。";
+"An unquoted regex: pattern runs to the end of the query. Quote the pattern to add filters after it." = "regex: 后的表达式会延续到查询末尾。用引号括起表达式，即可在其后添加筛选条件。";
 "Common Regex Patterns" = "常用正则模式";
 "Examples" = "示例";
 "Match a or b" = "匹配 a 或 b";
@@ -355,5 +356,90 @@
 "New Tab" = "新建标签";
 "Close Tab" = "关闭标签";
 "Tab %d" = "标签 %d";
+"Search database" = "检索数据库";
+"All databases" = "全部数据库";
+"This Mac" = "本机";
+"Online" = "在线";
+"Offline" = "离线";
+"%@ · Offline" = "%@ · 离线";
+"%@ · %d items · %@" = "%@ · %d 项 · %@";
+"Offline disks remain searchable" = "离线硬盘仍可检索";
+"Content search: This Mac" = "内容搜索：本机";
+"This disk supports filename search" = "此硬盘支持文件名搜索";
+"Content search is available in the This Mac database. Remove infile: to search this disk's saved filenames." = "内容搜索适用于本机数据库。删除 infile: 前缀即可检索此硬盘已保存的文件名索引。";
+"Disk is offline" = "硬盘已离线";
+"Connect %@ and refresh the search to open or change its files. Its saved index is still searchable." = "请连接 %@ 并刷新搜索后，再打开或修改其中的文件。已保存的索引仍可检索。";
+"OK" = "好";
+
+"Legacy index" = "历史索引";
+
+"External Disk Databases" = "外接磁盘数据库";
+
+// Search reliability and interaction improvements
+"0 – 10 KB" = "0 – 10 KB";
+"1 MB – 16 MB" = "1 MB – 16 MB";
+"10 KB – 100 KB" = "10 KB – 100 KB";
+"100 KB – 1 MB" = "100 KB – 1 MB";
+"16 MB – 128 MB" = "16 MB – 128 MB";
+"128 MB or larger" = "至少 128 MB";
+"Accent Color" = "强调色";
+"Appearance" = "外观";
+"Clear filters" = "清除筛选条件";
+"Clear search" = "清空搜索";
+"Close Other Tabs" = "关闭其他标签页";
+"Close Tabs to the Right" = "关闭右侧标签页";
+"Content result limit reached; narrow your search." = "全文结果已达到上限，请缩小搜索范围。";
+"Could not move %d files to Trash" = "有 %d 个文件未能移入废纸篓";
+"Could not open Terminal" = "无法打开终端";
+"Could not open file" = "无法打开文件";
+"Define custom search shortcuts. For example, \"mycode\" → \"ext:swift;py;go\" lets you type mycode: to search those extensions." = "定义自定义搜索快捷方式。例如，\"mycode\" → \"ext:swift;py;go\" 表示输入 mycode: 即可搜索这些扩展名。";
+"Enable content indexing in Settings to search file contents." = "请在设置中启用内容索引后搜索文件内容。";
+"Expansion (e.g., ext:swift;py;go)" = "展开内容（例如 ext:swift;py;go）";
+"Find in Results" = "在结果中查找";
+"Find in results..." = "在结果中查找…";
+"Match Filename Only" = "匹配完整文件名";
+"No search history" = "暂无搜索历史";
+"Off" = "关闭";
+"On" = "开启";
+"Press Return to search" = "按回车键开始搜索";
+"Preview Panel" = "预览面板";
+"Result Font Size" = "结果字号";
+"Result limit reached (%d)" = "已达到结果上限（%d）";
+"Search History" = "搜索历史";
+"Search Macros" = "搜索宏";
+"Searching..." = "正在搜索…";
+"The file may have moved or access may be restricted." = "文件可能已移动，或当前没有访问权限。";
+"Try another term, or clear active filters." = "请尝试其他关键词，或清除当前筛选条件。";
+
+"Some protected folders are inaccessible. If Full Disk Access is enabled, quit and reopen MacEverything." = "当前仍无法访问部分受保护目录。若已开启完全磁盘访问权限，请彻底退出并重新打开 MacEverything。";
+"Check again" = "重新检测";
+"Offline = disconnected; saved filenames remain searchable" = "离线表示磁盘已断开，仍可搜索保存的文件名";
+"Database details" = "数据库说明";
+"Manage Databases" = "管理数据库";
+"Only disconnected databases can be deleted. Eject a mounted disk first." = "只能删除已断开的数据库；已挂载磁盘请先推出。";
+"Eject this disk before deleting its database." = "请先推出该磁盘，再删除其数据库。";
+"Delete Database" = "删除数据库";
+"Delete “%@” Database?" = "删除“%@”数据库？";
+"This permanently removes the saved filename index. It does not delete files from the disk." = "这会永久移除已保存的文件名索引，但不会删除磁盘上的任何文件。";
+"Could Not Delete Database" = "无法删除数据库";
+"The database may have reconnected or is still synchronizing. Eject the disk and try again." = "数据库可能已重新连接或仍在同步。请推出磁盘后重试。";
+"Available" = "可用";
+"Mounted" = "已挂载";
+"Disconnected (saved index)" = "未连接（保留索引）";
+"Local index" = "本机索引";
+"Disk index" = "磁盘索引";
+"Disk image" = "磁盘镜像";
+"%@ · %@ · %d items · %@" = "%@ · %@ · %d 项 · %@";
+"Each physical disk has its own saved file index. Mounted disk images such as DMG installers are ignored and do not create databases. Different disk IDs remain separate even when their names match." = "每块物理磁盘单独保存一份文件索引。DMG 安装包等已挂载磁盘镜像会被忽略，不会创建数据库。同名但磁盘 ID 不同的条目会分别保留。";
+"Mounted means the disk is connected. Disconnected means only its saved index is available; reconnect it to open files. Item counts include files and folders." = "“已挂载”表示磁盘当前已连接。“未连接”表示只保留历史索引，可以搜索文件名，重新连接磁盘后才能打开文件。项数包含文件和文件夹。";
+"Last mount location: %@" = "最近挂载位置：%@";
+"Image file: %@" = "镜像文件：%@";
+"Image source was not recorded; the name alone does not identify the disk type." = "未记录镜像来源，不能仅凭名称判断磁盘类型。";
+"Disk ID: %@" = "磁盘 ID：%@";
+
+
+"Recent Changes Limit" = "最近更改数量上限";
+"Limits recent changes shown when the search is empty. Scroll to load more. Larger limits may take longer to refresh." = "未输入搜索条件时，最多列出这些最近更改记录。向下滚动加载更多；数量越大，刷新可能越慢。";
+"Recent changes: showing %d of %d items" = "最近更改：当前显示 %d / %d 项";
 
 "Loading saved index..." = "正在恢复已保存的索引…";

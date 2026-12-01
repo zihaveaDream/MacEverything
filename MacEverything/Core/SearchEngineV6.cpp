@@ -122,6 +122,11 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
 
     liveCount_.store(actualLive, std::memory_order_relaxed);
 
+    // Recent results are part of the launch-critical surface, not a secondary
+    // search accelerator. Build this bounded cache now so an empty search can
+    // render immediately instead of linearly scanning every cached record.
+    rebuildRecentCache();
+
     // Phase 2: defer trigram index building to background
     phase2Pending_.store(true, std::memory_order_release);
     phase2StartRecordCount_ = static_cast<uint32_t>(types_.size());
@@ -189,7 +194,6 @@ void SearchEngine::completePhase2() {
     // Only snapshot types_ (lightweight ~5MB for 5.5M records) instead of
     // the full SoA data (~440MB if using FileRecord structs).
     std::vector<uint8_t> snapTypes;
-    std::vector<int64_t> snapModTimes;
     StringPool snapNamePool;
     StringPool snapOrigNamePool;
     StringPool snapPathPool;
@@ -199,7 +203,6 @@ void SearchEngine::completePhase2() {
     {
         std::shared_lock lock(mutex_);
         snapTypes = types_;
-        snapModTimes = modTimes_;
         snapNamePool = namePool_;
         if (options_.enablePinyinInitials) snapOrigNamePool = origNamePool_;
         snapPathPool = pathPool_;
@@ -222,7 +225,6 @@ void SearchEngine::completePhase2() {
         pathTrigramIndex = buildPathTrigramIndexFromData(snapPathPool);
         pathIdxToRecords = buildPathIdxToRecordsFromData(snapTypes, snapPathIndices, snapPathPoolSize);
     }
-    auto recentCache = buildRecentCacheFromData(snapTypes, snapModTimes, kRecentCacheSize);
     auto extensionIndex = buildExtensionIndexFromData(snapTypes, snapNamePool);
     auto cjkBigramIndex = buildCJKBigramIndexFromData(snapTypes, snapNamePool);
 
@@ -237,7 +239,6 @@ void SearchEngine::completePhase2() {
         pinyinInitialsTrigramIndex_ = std::move(pinyinInitialsTrigramIndex);
         pathTrigramIndex_ = std::move(pathTrigramIndex);
         pathIdxToRecords_ = std::move(pathIdxToRecords);
-        recentCache_ = std::move(recentCache);
         extensionIndex_ = std::move(extensionIndex);
         cjkBigramIndex_ = std::move(cjkBigramIndex);
 

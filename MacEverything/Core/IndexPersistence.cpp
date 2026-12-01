@@ -4,6 +4,69 @@
 #include <cstring>
 #include <cmath>
 #include <cstdio>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <cstddef>
+
+namespace {
+// A cursor-only checkpoint is valid only for the exact, durable base snapshot.
+// Replacing the snapshot invalidates it, including after a crash during compaction.
+struct EventCheckpoint {
+    uint64_t magic = 0x4D45435030303031ULL;
+    uint64_t inode = 0, size = 0;
+    int64_t seconds = 0, nanoseconds = 0;
+    uint64_t eventID = 0;
+    uint32_t crc = 0;
+};
+bool snapshotIdentity(const std::string& path, EventCheckpoint& value) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return false;
+    value.inode = st.st_ino; value.size = st.st_size;
+    value.seconds = st.st_mtimespec.tv_sec; value.nanoseconds = st.st_mtimespec.tv_nsec;
+    return true;
+}
+void readCheckpoint(const std::string& path, IndexMetadata& meta) {
+    EventCheckpoint saved {}, current {};
+    FILE* file = fopen((path + ".checkpoint").c_str(), "rb");
+    if (!file) return;
+    bool ok = fread(&saved, sizeof(saved), 1, file) == 1;
+    fclose(file);
+    if (ok && snapshotIdentity(path, current) && saved.magic == current.magic &&
+        saved.inode == current.inode && saved.size == current.size &&
+        saved.seconds == current.seconds && saved.nanoseconds == current.nanoseconds &&
+        saved.crc == IndexWAL::crc32(&saved, offsetof(EventCheckpoint, crc))) {
+        meta.lastEventId = saved.eventID;
+    }
+}
+bool writeCheckpoint(const std::string& path, uint64_t eventID) {
+    EventCheckpoint value {};
+    if (!snapshotIdentity(path, value)) return false;
+    value.eventID = eventID;
+    value.crc = IndexWAL::crc32(&value, offsetof(EventCheckpoint, crc));
+    const std::string temporary = path + ".checkpoint.tmp";
+    FILE* file = fopen(temporary.c_str(), "wb");
+    if (!file) return false;
+    bool ok = fwrite(&value, sizeof(value), 1, file) == 1 && fflush(file) == 0 && fsync(fileno(file)) == 0;
+    if (fclose(file) != 0) ok = false;
+    if (ok) ok = rename(temporary.c_str(), (path + ".checkpoint").c_str()) == 0;
+    if (!ok) unlink(temporary.c_str());
+    return ok;
+}
+
+bool regularFileExists(const std::string& path) {
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool syncFile(const std::string& path) {
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    const bool ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+}
+} // namespace
 
 IndexPersistence::IndexPersistence(std::shared_ptr<SearchEngine> engine,
                                    const std::string& basePath,
@@ -34,116 +97,135 @@ uint64_t IndexPersistence::load() {
 }
 
 uint64_t IndexPersistence::load(const std::string& expectedConfigSignature) {
-    uint64_t lastEventId = 0;
-
-    // 1. Try v6 flat SoA format first (fast path)
-    bool loaded = false;
-    if (flatWriter_->exists()) {
-        IndexMetadata meta;
-        loaded = flatWriter_->load(*engine_, &meta);
-        if (loaded) {
-            auto it = meta.extra.find("config_signature");
-            std::string actualSignature = it == meta.extra.end() ? "" : it->second;
-            if (!expectedConfigSignature.empty() && actualSignature != expectedConfigSignature) {
-                LOG_WARN("IndexPersistence", "Config signature changed since last run — "
-                         "discarding stale v6 index (a full rebuild will follow)");
-                engine_->loadRecords({});
-                std::remove(v6Path_.c_str());
-                std::remove(walPath_.c_str());
-                loaded = false;
-            } else {
-                lastEventId = meta.lastEventId;
-                LOG_INFO("IndexPersistence", "Loaded v6 flat index, lastEventId=" << lastEventId
-                          << ", liveRecords=" << engine_->liveRecordCount());
-            }
-        } else {
-            LOG_ERROR("IndexPersistence", "v6 flat index corrupt, trying paged format");
-        }
-    }
-
-    // 2. Fallback to paged format (v5)
+    std::lock_guard<std::recursive_mutex> serialization(flushMutex_);
+    needsReconciliation_ = false;
+    IndexMetadata meta;
+    bool loaded = flatWriter_->exists() && flatWriter_->load(*engine_, &meta);
+    if (loaded) readCheckpoint(v6Path_, meta);
     if (!loaded && pagedWriter_->exists()) {
-        IndexMetadata meta;
         loaded = pagedWriter_->load(*engine_, &meta);
-        if (loaded) {
-            if (!expectedConfigSignature.empty()) {
-                LOG_WARN("IndexPersistence", "Ignoring paged index because config signature is unavailable");
-                engine_->loadRecords({});
-                std::remove(walPath_.c_str());
-                loaded = false;
-            } else {
-                lastEventId = meta.lastEventId;
-                LOG_INFO("IndexPersistence", "Loaded paged index, lastEventId=" << lastEventId
-                          << ", liveRecords=" << engine_->liveRecordCount());
-                // Auto-migrate to v6 flat format
-                IndexMetadata migrateMeta;
-                migrateMeta.lastEventId = lastEventId;
-                if (flatWriter_->fullRewrite(*engine_, migrateMeta)) {
-                    LOG_INFO("IndexPersistence", "Migrated paged index to v6 flat format");
-                }
-            }
-        } else {
-            LOG_ERROR("IndexPersistence", "Paged index corrupt, trying legacy format");
+    }
+    if (!loaded) loaded = engine_->loadFromFile(basePath_, &meta.lastEventId);
+    if (loaded) {
+        lastMetadata_ = meta;
+        auto it = meta.extra.find("config_signature");
+        const std::string signature = it == meta.extra.end() ? "" : it->second;
+        needsReconciliation_ = !expectedConfigSignature.empty() && signature != expectedConfigSignature;
+        if (needsReconciliation_) {
+            LOG_INFO("IndexPersistence", "Configuration changed — retaining cached records for safe reconciliation");
         }
+        if (!flatWriter_->exists()) flatWriter_->fullRewrite(*engine_, meta);
+        LOG_INFO("IndexPersistence", "Loaded index, lastEventId=" << meta.lastEventId
+                 << ", liveRecords=" << engine_->liveRecordCount());
     }
-
-    // 3. Fallback to legacy v3 format
-    if (!loaded) {
-        loaded = engine_->loadFromFile(basePath_, &lastEventId);
-        if (loaded) {
-            if (!expectedConfigSignature.empty()) {
-                LOG_WARN("IndexPersistence", "Ignoring legacy index because config signature is unavailable");
-                engine_->loadRecords({});
-                std::remove(walPath_.c_str());
-                loaded = false;
-            } else {
-                LOG_INFO("IndexPersistence", "Loaded legacy index, lastEventId=" << lastEventId
-                          << ", liveRecords=" << engine_->liveRecordCount());
-                // Auto-migrate to v6 flat format
-                IndexMetadata migrateMeta;
-                migrateMeta.lastEventId = lastEventId;
-                if (flatWriter_->fullRewrite(*engine_, migrateMeta)) {
-                    LOG_INFO("IndexPersistence", "Migrated legacy index to v6 flat format");
-                }
-            }
-        } else {
-            LOG_INFO("IndexPersistence", "No base index found at " << basePath_);
-        }
+    // A crash or failed snapshot/rename may leave both segments. The canonical
+    // segment is older; replaying .new last restores the latest update/remove.
+    for (const auto& path : {walPath_, walPath_ + ".new"}) {
+        auto entries = IndexWAL::readAll(path);
+        if (!entries.empty()) engine_->replayWALEntries(std::move(entries));
     }
-
-    // 3. In-place WAL replay using pathIndex_ for O(1) lookups
-    auto entries = IndexWAL::readAll(walPath_);
-    if (!entries.empty()) {
-        LOG_INFO("IndexPersistence", "Replaying " << entries.size() << " WAL entries (in-place mode)");
-        engine_->replayWALEntries(std::move(entries));
-        LOG_INFO("IndexPersistence", "WAL replay done, liveRecords=" << engine_->liveRecordCount());
-    }
-
-    return lastEventId;
+    return needsReconciliation_ ? 0 : meta.lastEventId;
 }
 
 void IndexPersistence::attachWAL() {
+    std::lock_guard<std::recursive_mutex> serialization(flushMutex_);
+    {
+        std::lock_guard<std::mutex> lock(walMutex_);
+        if (wal_ && wal_->isOpen()) {
+            engine_->attachWAL(wal_);
+            return;
+        }
+    }
+    // Do not append new operations to the older segment after recovering .new.
+    const std::string path = regularFileExists(walPath_ + ".new") ? walPath_ + ".new" : walPath_;
     auto newWal = std::make_shared<IndexWAL>();
-    if (newWal->open(walPath_)) {
+    if (newWal->open(path)) {
         {
             std::lock_guard<std::mutex> lock(walMutex_);
             wal_ = newWal;
         }
+        activeWALPath_ = path;
         engine_->attachWAL(newWal);
-        LOG_INFO("IndexPersistence", "WAL attached at " << walPath_);
+        LOG_INFO("IndexPersistence", "WAL attached at " << path);
     } else {
-        LOG_ERROR("IndexPersistence", "Failed to open WAL at " << walPath_);
+        LOG_ERROR("IndexPersistence", "Failed to open WAL at " << path);
     }
 }
 
+void IndexPersistence::setBufferedWALWrites(bool enabled) {
+    std::lock_guard<std::recursive_mutex> serialization(flushMutex_);
+    std::shared_ptr<IndexWAL> wal;
+    {
+        std::lock_guard<std::mutex> lock(walMutex_);
+        wal = wal_;
+    }
+    if (wal) wal->setBufferedWrites(enabled);
+}
+
+bool IndexPersistence::prepareSnapshotWAL(std::shared_ptr<IndexWAL>& previous) {
+    const std::string nextPath = walPath_ + ".new";
+    if (activeWALPath_ == nextPath) {
+        // Recovery retries keep appending to the existing live segment. Opening
+        // another handle here used to close or reuse the very WAL still in use.
+        return true;
+    }
+    if (regularFileExists(nextPath)) {
+        LOG_ERROR("IndexPersistence", "Unrecovered WAL segment exists; deferring rotation: " << nextPath);
+        return false;
+    }
+    auto next = std::make_shared<IndexWAL>();
+    if (!next->open(nextPath)) {
+        LOG_ERROR("IndexPersistence", "Cannot open replacement WAL: " << nextPath);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(walMutex_);
+        previous = wal_;
+        wal_ = next;
+    }
+    engine_->attachWAL(next);
+    activeWALPath_ = nextPath;
+    // Every operation before the swap now belongs to the immutable old segment.
+    if (previous) previous->sync();
+    return true;
+}
+
+bool IndexPersistence::finishSnapshotWAL(const IndexMetadata& metadata,
+                                        std::shared_ptr<IndexWAL> previous) {
+    // fullRewrite uses stdio; explicitly sync the closed snapshot before retiring
+    // any recovery log. A failed sync leaves both WAL segments available.
+    if (!syncFile(v6Path_) || !syncFile(activeWALPath_)) {
+        if (previous) previous->close();
+        LOG_ERROR("IndexPersistence", "Snapshot/WAL sync failed; keeping recovery segments");
+        return false;
+    }
+    if (rename(activeWALPath_.c_str(), walPath_.c_str()) != 0) {
+        if (previous) previous->close();
+        LOG_ERROR("IndexPersistence", "Cannot promote recovery WAL; continuing at " << activeWALPath_);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(walMutex_);
+        if (wal_) wal_->updatePath(walPath_);
+    }
+    activeWALPath_ = walPath_;
+    if (previous) previous->close();
+    lastMetadata_ = metadata;
+    needsReconciliation_ = false;
+    if (contentRemapPending_ && contentPersistence_) contentPersistence_->compact(true);
+    contentRemapPending_ = false;
+    return true;
+}
+
 void IndexPersistence::flush(uint64_t lastEventId, bool force) {
+    std::lock_guard<std::recursive_mutex> serialization(flushMutex_);
     IndexMetadata meta = lastMetadata_;
     meta.lastEventId = lastEventId;
     flush(meta, force);
 }
 
 void IndexPersistence::flush(const IndexMetadata& metadata, bool force) {
-    lastMetadata_ = metadata;
+    std::lock_guard<std::recursive_mutex> serialization(flushMutex_);
 
     static constexpr size_t kWALHeaderSize = 2 * sizeof(uint32_t); // magic + version
     {
@@ -152,12 +234,15 @@ void IndexPersistence::flush(const IndexMetadata& metadata, bool force) {
             LOG_INFO("IndexPersistence", "Skipping flush — no WAL");
             return;
         }
-        if (force) {
-            if (wal_->currentSize() <= kWALHeaderSize && flatWriter_->exists()) {
-                LOG_INFO("IndexPersistence", "Skipping flush — WAL is empty and base file exists");
-                return;
+        if (activeWALPath_ != walPath_ + ".new" &&
+            wal_->currentSize() <= kWALHeaderSize && flatWriter_->exists() &&
+            metadata.extra == lastMetadata_.extra) {
+            if (metadata.lastEventId != lastMetadata_.lastEventId) {
+                if (writeCheckpoint(v6Path_, metadata.lastEventId)) lastMetadata_ = metadata;
             }
-        } else {
+            return;
+        }
+        if (!force && activeWALPath_ != walPath_ + ".new") {
             if (!wal_->isDirty()) {
                 LOG_INFO("IndexPersistence", "Skipping flush — no mutations since last flush");
                 return;
@@ -184,65 +269,22 @@ void IndexPersistence::flush(const IndexMetadata& metadata, bool force) {
         return;
     }
 
-    // 1. Open a fresh WAL before detaching the old one
-    auto newWal = std::make_shared<IndexWAL>();
-    std::string newWalPath = walPath_ + ".new";
-    if (!newWal->open(newWalPath)) {
-        LOG_ERROR("IndexPersistence", "Failed to open new WAL for flush");
+    std::shared_ptr<IndexWAL> previous;
+    if (!prepareSnapshotWAL(previous)) return;
+    if (!flatWriter_->fullRewrite(*engine_, metadata)) {
+        if (previous) previous->close();
+        LOG_ERROR("IndexPersistence", "Snapshot failed; retaining canonical and .new WAL for recovery");
         return;
     }
-
-    // 2. Atomically swap WAL
-    std::shared_ptr<IndexWAL> oldWal;
-    {
-        std::lock_guard<std::mutex> lock(walMutex_);
-        oldWal = wal_;
-        wal_ = newWal;
+    if (finishSnapshotWAL(metadata, previous)) {
+        LOG_INFO("IndexPersistence", "Flushed v6 index, lastEventId=" << metadata.lastEventId);
     }
-    engine_->attachWAL(newWal);
-
-    // 3. Full rewrite v6 flat format
-    bool writeOk = flatWriter_->fullRewrite(*engine_, metadata);
-
-    if (writeOk) {
-        LOG_INFO("IndexPersistence", "Flushed v6 flat index, lastEventId=" << metadata.lastEventId
-                  << ", liveRecords=" << engine_->liveRecordCount());
-    } else {
-        LOG_ERROR("IndexPersistence", "Failed to flush paged index — keeping old WAL for recovery");
-        if (oldWal) oldWal->close();
-        return;
-    }
-
-    // 4. Rename new WAL to replace old
-    if (rename(newWalPath.c_str(), walPath_.c_str()) != 0) {
-        LOG_ERROR("IndexPersistence", "Failed to rename WAL: " << newWalPath
-                  << " -> " << walPath_ << " (errno=" << errno << ": " << strerror(errno) << ")");
-    } else {
-        std::lock_guard<std::mutex> lock(walMutex_);
-        if (wal_) wal_->updatePath(walPath_);
-    }
-
-    // 5. Close old WAL
-    if (oldWal) oldWal->close();
 }
 
 void IndexPersistence::fullCompact(const IndexMetadata& metadata) {
-    // 1. Open a fresh WAL
-    auto newWal = std::make_shared<IndexWAL>();
-    std::string newWalPath = walPath_ + ".new";
-    if (!newWal->open(newWalPath)) {
-        LOG_ERROR("IndexPersistence", "Failed to open new WAL for full compaction");
-        return;
-    }
-
-    // 2. Swap WAL
-    std::shared_ptr<IndexWAL> oldWal;
-    {
-        std::lock_guard<std::mutex> lock(walMutex_);
-        oldWal = wal_;
-        wal_ = newWal;
-    }
-    engine_->attachWAL(newWal);
+    std::lock_guard<std::recursive_mutex> serialization(flushMutex_);
+    std::shared_ptr<IndexWAL> previous;
+    if (!prepareSnapshotWAL(previous)) return;
 
     // 3. Compact in-memory records (remove tombstones)
     uint32_t beforeTotal = engine_->recordCount();
@@ -255,35 +297,18 @@ void IndexPersistence::fullCompact(const IndexMetadata& metadata) {
     }
     if (!remap.empty() && contentIndex_) {
         contentIndex_->remapFileIndices(remap);
-        // Flush content index to disk so its base file stays in sync with the
-        // search engine's compacted indices.  Without this, the content base
-        // file retains old indices that point to wrong records after restart.
-        if (contentPersistence_) {
-            contentPersistence_->compact(true);
-        }
+        // Persist this remapping only after the matching file snapshot succeeds.
+        contentRemapPending_ = true;
     }
 
-    // 4. Full rewrite v6 flat format
-    if (flatWriter_->fullRewrite(*engine_, metadata)) {
-        LOG_INFO("IndexPersistence", "Full compaction done, lastEventId=" << metadata.lastEventId
-                  << ", liveRecords=" << engine_->liveRecordCount());
-    } else {
-        LOG_ERROR("IndexPersistence", "Failed to write full compaction — keeping old WAL");
-        if (oldWal) oldWal->close();
+    if (!flatWriter_->fullRewrite(*engine_, metadata)) {
+        if (previous) previous->close();
+        LOG_ERROR("IndexPersistence", "Compaction snapshot failed; retaining both recovery WAL segments");
         return;
     }
-
-    // 5. Rename WAL
-    if (rename(newWalPath.c_str(), walPath_.c_str()) != 0) {
-        LOG_ERROR("IndexPersistence", "Failed to rename WAL: " << newWalPath
-                  << " -> " << walPath_);
-    } else {
-        std::lock_guard<std::mutex> lock(walMutex_);
-        if (wal_) wal_->updatePath(walPath_);
+    if (finishSnapshotWAL(metadata, previous)) {
+        LOG_INFO("IndexPersistence", "Full compaction done, lastEventId=" << metadata.lastEventId);
     }
-
-    // 6. Close old WAL
-    if (oldWal) oldWal->close();
 }
 
 double IndexPersistence::computeAdaptiveInterval() const {
@@ -364,7 +389,13 @@ void IndexPersistence::startAutoCompaction(double intervalSec, std::shared_ptr<F
     dispatch_source_set_event_handler(timer_, ^{
         if (!alive->load(std::memory_order_acquire)) return;
         uint64_t eventId = watcher ? watcher->getLastEventId() : 0;
-        self->flush(eventId);
+        std::function<IndexMetadata()> provider;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->flushMutex_);
+            provider = self->metadataProvider_;
+        }
+        if (provider) self->flush(provider());
+        else self->flush(eventId);
         double newInterval = self->computeAdaptiveInterval();
         self->rescheduleTimer(newInterval);
     });

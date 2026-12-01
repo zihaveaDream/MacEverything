@@ -233,7 +233,7 @@
 "Example: <hello | world> .txt" = "Example: <hello | world> .txt";
 "Wildcards / Glob" = "Wildcards / Glob";
 "Zero or more characters" = "Zero or more characters";
-"Exactly one character" = "Exactly one character";
+"Matches part1.txt or partA.txt" = "Matches part1.txt or partA.txt";
 "Files ending with .txt" = "Files ending with .txt";
 "Files starting with test" = "Files starting with test";
 "All" = "All";
@@ -249,8 +249,8 @@
 "Path filter" = "Path filter";
 "Filter by path..." = "Filter by path...";
 "Files containing keyword" = "Files containing keyword";
-"ECMAScript regex (case-insensitive)" = "ECMAScript regex (case-insensitive)";
-"Example: regex:^test  regex:\\.cpp$" = "Example: regex:^test  regex:\\.cpp$";
+"RE2 regular expression, case-insensitive by default" = "RE2 regular expression, case-insensitive by default";
+"Quote the pattern to add a filter after it" = "Quote the pattern to add a filter after it";
 "Extension Filter" = "Extension Filter";
 "Files with .cpp extension" = "Files with .cpp extension";
 "Multiple extensions (semicolon-separated)" = "Multiple extensions (semicolon-separated)";
@@ -268,7 +268,7 @@
 "Path Filter" = "Path Filter";
 "Path contains keyword" = "Path contains keyword";
 "Path does not contain keyword" = "Path does not contain keyword";
-"Immediate parent matches" = "Immediate parent matches";
+"Direct children of /usr/local" = "Direct children of /usr/local";
 "Directory depth less than 3" = "Directory depth less than 3";
 "Directory depth greater than 5" = "Directory depth greater than 5";
 "Date Filter" = "Date Filter";
@@ -284,14 +284,14 @@
 "Modified between Jan and Jun 2024" = "Modified between Jan and Jun 2024";
 "Also: datemodified:  datecreated:  dateaccessed:" = "Also: datemodified:  datecreated:  dateaccessed:";
 "Name Length Filter" = "Name Length Filter";
-"Filename longer than 10 chars" = "Filename longer than 10 chars";
-"Filename shorter than 5 chars" = "Filename shorter than 5 chars";
-"Filename at least 8 chars" = "Filename at least 8 chars";
+"Filename longer than 10 UTF-8 bytes" = "Filename longer than 10 UTF-8 bytes";
+"Filename shorter than 5 UTF-8 bytes" = "Filename shorter than 5 UTF-8 bytes";
+"Filename at least 8 UTF-8 bytes long" = "Filename at least 8 UTF-8 bytes long";
 "Match Modifiers" = "Match Modifiers";
 "Force case-sensitive match" = "Force case-sensitive match";
 "Force case-insensitive match" = "Force case-insensitive match";
 "Whole word match" = "Whole word match";
-"Whole filename match (without extension)" = "Whole filename match (without extension)";
+"Match the entire filename, including its extension" = "Match the entire filename, including its extension";
 "Aliases: wholeword:  wholefilename:" = "Aliases: wholeword:  wholefilename:";
 "File Type Macros" = "File Type Macros";
 "Structured Path Query" = "Structured Path Query";
@@ -301,7 +301,8 @@
 "Non-adjacent: abc and def with gaps" = "Non-adjacent: abc and def with gaps";
 "Path segments are matched right-to-left" = "Path segments are matched right-to-left";
 "Content Search" = "Content Search";
-"Search file contents for keyword" = "Search file contents for keyword";
+"Find TODO in indexed local text files" = "Find TODO in indexed local text files";
+"Choose extensions in Settings → Index File Info → Content Settings and click Apply. Start the query with infile: followed by the text to find." = "Choose extensions in Settings → Index File Info → Content Settings and click Apply. Start the query with infile: followed by the text to find.";
 "Tilde Expansion" = "Tilde Expansion";
 "Expands ~ to your home directory" = "Expands ~ to your home directory";
 "Glob in home directory" = "Glob in home directory";
@@ -311,7 +312,7 @@
 "Search menu" = "Search menu";
 "Turn on regular expressions for the current search." = "Turn on regular expressions for the current search.";
 "Use regex for a single query without changing the menu option." = "Use regex for a single query without changing the menu option.";
-"The regex: prefix treats the rest of the query as the pattern, including spaces and |." = "The regex: prefix treats the rest of the query as the pattern, including spaces and |.";
+"An unquoted regex: pattern runs to the end of the query. Quote the pattern to add filters after it." = "An unquoted regex: pattern runs to the end of the query. Quote the pattern to add filters after it.";
 "Common Regex Patterns" = "Common Regex Patterns";
 "Examples" = "Examples";
 "Match a or b" = "Match a or b";
@@ -355,5 +356,90 @@
 "New Tab" = "New Tab";
 "Close Tab" = "Close Tab";
 "Tab %d" = "Tab %d";
+"Search database" = "Search database";
+"All databases" = "All databases";
+"This Mac" = "This Mac";
+"Online" = "Online";
+"Offline" = "Offline";
+"%@ · Offline" = "%@ · Offline";
+"%@ · %d items · %@" = "%@ · %d items · %@";
+"Offline disks remain searchable" = "Offline disks remain searchable";
+"Content search: This Mac" = "Content search: This Mac";
+"This disk supports filename search" = "This disk supports filename search";
+"Content search is available in the This Mac database. Remove infile: to search this disk's saved filenames." = "Content search is available in the This Mac database. Remove infile: to search this disk's saved filenames.";
+"Disk is offline" = "Disk is offline";
+"Connect %@ and refresh the search to open or change its files. Its saved index is still searchable." = "Connect %@ and refresh the search to open or change its files. Its saved index is still searchable.";
+"OK" = "OK";
+
+"Legacy index" = "Legacy index";
+
+"External Disk Databases" = "External Disk Databases";
+
+// Search reliability and interaction improvements
+"0 – 10 KB" = "0 – 10 KB";
+"1 MB – 16 MB" = "1 MB – 16 MB";
+"10 KB – 100 KB" = "10 KB – 100 KB";
+"100 KB – 1 MB" = "100 KB – 1 MB";
+"16 MB – 128 MB" = "16 MB – 128 MB";
+"128 MB or larger" = "128 MB or larger";
+"Accent Color" = "Accent Color";
+"Appearance" = "Appearance";
+"Clear filters" = "Clear filters";
+"Clear search" = "Clear search";
+"Close Other Tabs" = "Close Other Tabs";
+"Close Tabs to the Right" = "Close Tabs to the Right";
+"Content result limit reached; narrow your search." = "Content result limit reached; narrow your search.";
+"Could not move %d files to Trash" = "Could not move %d files to Trash";
+"Could not open Terminal" = "Could not open Terminal";
+"Could not open file" = "Could not open file";
+"Define custom search shortcuts. For example, \"mycode\" → \"ext:swift;py;go\" lets you type mycode: to search those extensions." = "Define custom search shortcuts. For example, \"mycode\" → \"ext:swift;py;go\" lets you type mycode: to search those extensions.";
+"Enable content indexing in Settings to search file contents." = "Enable content indexing in Settings to search file contents.";
+"Expansion (e.g., ext:swift;py;go)" = "Expansion (e.g., ext:swift;py;go)";
+"Find in Results" = "Find in Results";
+"Find in results..." = "Find in results...";
+"Match Filename Only" = "Match Filename Only";
+"No search history" = "No search history";
+"Off" = "Off";
+"On" = "On";
+"Press Return to search" = "Press Return to search";
+"Preview Panel" = "Preview Panel";
+"Result Font Size" = "Result Font Size";
+"Result limit reached (%d)" = "Result limit reached (%d)";
+"Search History" = "Search History";
+"Search Macros" = "Search Macros";
+"Searching..." = "Searching...";
+"The file may have moved or access may be restricted." = "The file may have moved or access may be restricted.";
+"Try another term, or clear active filters." = "Try another term, or clear active filters.";
+
+"Some protected folders are inaccessible. If Full Disk Access is enabled, quit and reopen MacEverything." = "Some protected folders are inaccessible. If Full Disk Access is enabled, quit and reopen MacEverything.";
+"Check again" = "Check again";
+"Offline = disconnected; saved filenames remain searchable" = "Offline = disconnected; saved filenames remain searchable";
+"Database details" = "Database details";
+"Manage Databases" = "Manage Databases";
+"Only disconnected databases can be deleted. Eject a mounted disk first." = "Only disconnected databases can be deleted. Eject a mounted disk first.";
+"Eject this disk before deleting its database." = "Eject this disk before deleting its database.";
+"Delete Database" = "Delete Database";
+"Delete “%@” Database?" = "Delete “%@” Database?";
+"This permanently removes the saved filename index. It does not delete files from the disk." = "This permanently removes the saved filename index. It does not delete files from the disk.";
+"Could Not Delete Database" = "Could Not Delete Database";
+"The database may have reconnected or is still synchronizing. Eject the disk and try again." = "The database may have reconnected or is still synchronizing. Eject the disk and try again.";
+"Available" = "Available";
+"Mounted" = "Mounted";
+"Disconnected (saved index)" = "Disconnected (saved index)";
+"Local index" = "Local index";
+"Disk index" = "Disk index";
+"Disk image" = "Disk image";
+"%@ · %@ · %d items · %@" = "%@ · %@ · %d items · %@";
+"Each physical disk has its own saved file index. Mounted disk images such as DMG installers are ignored and do not create databases. Different disk IDs remain separate even when their names match." = "Each physical disk has its own saved file index. Mounted disk images such as DMG installers are ignored and do not create databases. Different disk IDs remain separate even when their names match.";
+"Mounted means the disk is connected. Disconnected means only its saved index is available; reconnect it to open files. Item counts include files and folders." = "Mounted means the disk is connected. Disconnected means only its saved index is available; reconnect it to open files. Item counts include files and folders.";
+"Last mount location: %@" = "Last mount location: %@";
+"Image file: %@" = "Image file: %@";
+"Image source was not recorded; the name alone does not identify the disk type." = "Image source was not recorded; the name alone does not identify the disk type.";
+"Disk ID: %@" = "Disk ID: %@";
+
+
+"Recent Changes Limit" = "Recent Changes Limit";
+"Limits recent changes shown when the search is empty. Scroll to load more. Larger limits may take longer to refresh." = "Limits recent changes shown when the search is empty. Scroll to load more. Larger limits may take longer to refresh.";
+"Recent changes: showing %d of %d items" = "Recent changes: showing %d of %d items";
 
 "Loading saved index..." = "Loading saved index...";

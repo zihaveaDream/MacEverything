@@ -7,6 +7,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Search file contents for the given keyword. Returns content results with snippets.
 - (NSArray<MEContentResult *> *)queryContent:(NSString *)keyword maxResults:(uint32_t)maxResults;
+- (NSArray<MEContentResult *> *)queryContent:(NSString *)keyword
+                                maxResults:(uint32_t)maxResults
+                                     roots:(NSArray<NSString *> *)roots
+                             excludedPaths:(NSArray<NSString *> *)excludedPaths
+                                 sessionId:(uint64_t)sessionId;
 
 /// Set allowed file extensions for content indexing (lowercase, without dot).
 - (void)setContentExtensions:(NSArray<NSString *> *)extensions;

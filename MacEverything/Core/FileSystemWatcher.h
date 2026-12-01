@@ -12,6 +12,7 @@ public:
     struct Event {
         std::string path;
         FSEventStreamEventFlags flags;
+        FSEventStreamEventId eventId = 0;
     };
 
     using Callback = std::function<void(std::vector<Event>)>;
@@ -40,9 +41,18 @@ public:
 
     bool isRunning() const { return stream_ != nullptr; }
 
-    /// Get the latest event ID seen by the watcher (for persistence).
+    /// Applied event watermark. Call acknowledgeEventId only after applying a whole batch.
     FSEventStreamEventId getLastEventId() const {
         return lastEventId_.load(std::memory_order_relaxed);
+    }
+
+    void acknowledgeEventId(FSEventStreamEventId eventId) {
+        auto previous = lastEventId_.load(std::memory_order_relaxed);
+        while (previous < eventId && !lastEventId_.compare_exchange_weak(previous, eventId,
+               std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    FSEventStreamEventId getLastReceivedEventId() const {
+        return lastReceivedEventId_.load(std::memory_order_acquire);
     }
 
     /// Whether the FSEvents journal was truncated (kFSEventStreamEventFlagMustScanSubDirs seen).
@@ -76,6 +86,7 @@ private:
     Callback callback_;
     ReplayDoneCallback onReplayDone_;
     std::atomic<FSEventStreamEventId> lastEventId_{0};
+    std::atomic<FSEventStreamEventId> lastReceivedEventId_{0};
     std::atomic<bool> journalTruncated_{false};
     std::atomic<uint64_t> totalEventsReceived_{0};
     void* earlyAbortSem_ = nullptr;  // Actually dispatch_semaphore_t; void* for ABI compat

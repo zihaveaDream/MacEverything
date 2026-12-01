@@ -4,6 +4,8 @@ import AppKit
 struct ContentResultRow: View {
     let item: ContentFileItem
     let hints: [HighlightHint]
+    var isSelected = false
+    var onSelect: (() -> Void)?
     var onDelete: (() -> Void)?
     @ObservedObject private var settings = AppSettings.shared
     @State private var isHovered = false
@@ -50,7 +52,7 @@ struct ContentResultRow: View {
         .padding(.horizontal, 6)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(isHovered ? Color.accentColor.opacity(0.12) : Color.clear)
+                .fill(isSelected ? Color.accentColor.opacity(0.22) : (isHovered ? Color.accentColor.opacity(0.12) : Color.clear))
         )
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -64,6 +66,10 @@ struct ContentResultRow: View {
             Divider()
             Button(L10n.tr("Copy File")) { copyFile() }
             Button(L10n.tr("Copy Filename")) { copyFilename() }
+            Button(L10n.tr("Copy Path")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.filePath, forType: .string)
+            }
             Divider()
             Button(L10n.tr("Move to Trash")) { trashFile() }
             Button(L10n.tr("Open in Terminal")) { openInTerminal() }
@@ -79,11 +85,14 @@ struct ContentResultRow: View {
             }
         }
         .onTapGesture(count: 1) {
+            onSelect?()
             if NSEvent.modifierFlags.contains(.command) {
                 revealInFinder()
             }
         }
         .accessibilityIdentifier("contentResultRow")
+        .accessibilityLabel(item.fileName + ", " + item.filePath)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func directoryPath(_ fullPath: String) -> String {
@@ -98,9 +107,7 @@ struct ContentResultRow: View {
     }
 
     private func openFile() {
-        if !NSWorkspace.shared.open(URL(fileURLWithPath: item.filePath)) {
-            NSSound.beep()
-        }
+        FileActions.open(URL(fileURLWithPath: item.filePath))
     }
 
     private func revealInFinder() {
@@ -108,7 +115,7 @@ struct ContentResultRow: View {
     }
 
     private func openInFinder() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: directoryPath(item.filePath)))
+        FileActions.open(URL(fileURLWithPath: directoryPath(item.filePath)))
     }
 
 
@@ -124,20 +131,11 @@ struct ContentResultRow: View {
     }
 
     private func trashFile() {
-        do {
-            try FileManager.default.trashItem(at: URL(fileURLWithPath: item.filePath), resultingItemURL: nil)
-            onDelete?()
-        } catch {
-            NSSound.beep()
-        }
+        if FileActions.trash([URL(fileURLWithPath: item.filePath)]).contains(item.filePath) { onDelete?() }
     }
 
     private func openInTerminal() {
-        let dirPath = (item.filePath as NSString).deletingLastPathComponent
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", "Terminal", dirPath]
-        try? process.run()
+        FileActions.openTerminal(at: (item.filePath as NSString).deletingLastPathComponent)
     }
 
     private func quickLook() {

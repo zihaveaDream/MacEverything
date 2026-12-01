@@ -3,201 +3,146 @@
 #include "RescanDebounce.h"
 #include "Logger.h"
 #include <sys/stat.h>
+#include <cerrno>
 
-// ═══════════════════════════════════════════════════════
-//  FSEvents application (replay path)
-// ═══════════════════════════════════════════════════════
-
-void ServiceEngine::applyFSEvents(
-    const std::vector<FileSystemWatcher::Event>& events,
-    std::shared_ptr<SearchEngine> engine)
-{
-    // Collect all mutation ops first, then apply in a single batch lock
-    std::vector<SearchEngine::MutationOp> ops;
-    ops.reserve(events.size());
-
-    // Content index updates are collected separately (they use their own lock)
-    std::vector<std::pair<std::string, bool>> contentUpdates; // path, isRemove
-
-    for (const auto& event : events) {
-        const std::string& path = event.path;
-        FSEventStreamEventFlags flags = event.flags;
-
-        if (!isPathAllowedByConfig(path, false)) continue;
-        if (!config_.includeAppBundleContents && isInsideAppBundle(path)) continue;
-
-        bool itemRemoved = (flags & kFSEventStreamEventFlagItemRemoved) != 0;
-        bool itemRenamed = (flags & kFSEventStreamEventFlagItemRenamed) != 0;
-
-        struct stat st;
-        bool exists = (lstat(path.c_str(), &st) == 0);
-
-        if (itemRemoved || (itemRenamed && !exists)) {
-            if (config_.contentIndexingEnabled) {
-                contentUpdates.push_back({path, true});
-            }
-            ops.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
-        } else if (exists) {
-            std::string dirPath, fileName;
-            size_t lastSlash = path.rfind('/');
-            if (lastSlash != std::string::npos) {
-                dirPath = path.substr(0, lastSlash);
-                fileName = path.substr(lastSlash + 1);
-            } else {
-                dirPath = ".";
-                fileName = path;
-            }
-            if (fileName.empty()) continue;
-
-            uint8_t type = 4;
-            if (S_ISREG(st.st_mode))       type = 1;
-            else if (S_ISDIR(st.st_mode))   type = pathEndsWithApp(path) ? 5 : 2;
-            else if (S_ISLNK(st.st_mode))   type = 3;
-
-            FileRecord record;
-            record.name = fileName;
-            record.path = dirPath;
-            record.type = type;
-            record.size = S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_size) : 0;
-            record.modTime = st.st_mtime;
-            record.birthTime = st.st_birthtime;
-            record.accessTime = st.st_atime;
-            record.inode = st.st_ino;
-            record.devId = static_cast<int32_t>(st.st_dev);
-
-            ops.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record)});
-
-            if (type == 1 && config_.contentIndexingEnabled && isPathAllowedByConfig(path, true)) {
-                contentUpdates.push_back({path, false});
-            }
-        }
-    }
-
-    // Apply content index updates (uses its own lock)
-    for (const auto& [path, isRemove] : contentUpdates) {
-        updateContentForPath(path, isRemove, engine);
-    }
-
-    // Apply all search engine mutations in a single lock acquisition
-    engine->batchMutate(std::move(ops));
+namespace {
+bool containsPath(const std::string& parent, const std::string& child) {
+    if (parent == "/") return !child.empty() && child.front() == '/';
+    return child == parent || (child.size() > parent.size() &&
+        child.compare(0, parent.size(), parent) == 0 && child[parent.size()] == '/');
+}
+bool sameRecord(const FileRecord& a, const FileRecord& b) {
+    // atime may change simply because a file was read, while st_dev may change
+    // across mount sessions. Treat neither as content/index identity.
+    return a.name == b.name && a.path == b.path && a.type == b.type && a.size == b.size &&
+        a.modTime == b.modTime && a.birthTime == b.birthTime && a.inode == b.inode;
+}
 }
 
-// ═══════════════════════════════════════════════════════
-//  Live monitoring
-// ═══════════════════════════════════════════════════════
-
-void ServiceEngine::startMonitoring() {
-    if (isMonitoring_.load(std::memory_order_relaxed)) return;
-
+bool ServiceEngine::applyFSEvents(const std::vector<FileSystemWatcher::Event>& events,
+                                  std::shared_ptr<SearchEngine> engine,
+                                  bool deferRescans,
+                                  std::vector<std::string>* deferredRescanPaths) {
+    if (shuttingDown_.load(std::memory_order_acquire)) return false;
+    std::vector<SearchEngine::MutationOp> operations;
+    std::vector<std::string> rescanRoots;
+    std::vector<std::string> removedDirectories;
+    std::vector<std::pair<std::string, bool>> contentUpdates;
+    bool complete = true;
+    const auto previousRetries = retryPaths();
     auto roots = effectiveScanRoots();
-
-    // Exclude app's own cache directory from FSEvents
-    std::vector<std::string> exclusions = config_.excludedPaths;
-    std::string cacheExclusion = config_.cachePath;
-    if (cacheExclusion.empty()) {
-        const char* home = std::getenv("HOME");
-        if (home) cacheExclusion = std::string(home) + "/Library/Caches/com.maceverything.app";
+    // Check roots once per batch. ENOENT under a disconnected mount is not a deletion.
+    bool rootsAvailable = true;
+    for (const auto& root : roots) {
+        struct stat st;
+        if (stat(root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) rootsAvailable = false;
     }
-    if (!cacheExclusion.empty()) {
-        exclusions.push_back(cacheExclusion);
-    }
-    if (!exclusions.empty()) {
-        watcher_->setExclusionPaths(exclusions);
-    }
-
-    watcher_->start(roots, [this](std::vector<FileSystemWatcher::Event> events) {
-        if (shuttingDown_.load(std::memory_order_relaxed)) return;
-
-        auto engine = safeEngine();
-        if (!engine) return;
-
-        std::vector<std::string> rescanDirs;
-        std::vector<SearchEngine::MutationOp> ops;
-        ops.reserve(events.size());
-        std::vector<std::pair<std::string, bool>> contentUpdates;
-        bool changed = false;
-
-        for (const auto& event : events) {
-            const std::string& path = event.path;
-            FSEventStreamEventFlags flags = event.flags;
-
-            if (!isPathAllowedByConfig(path, false)) continue;
-            if (!config_.includeAppBundleContents && isInsideAppBundle(path)) continue;
-
-            if (flags & kFSEventStreamEventFlagMustScanSubDirs) {
-                rescanDirs.push_back(path);
+    constexpr FSEventStreamEventFlags reconcileFlags =
+        kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
+        kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped |
+        kFSEventStreamEventFlagRootChanged;
+    for (const auto& event : events) {
+        if (event.path.empty()) continue; // checkpoint-only batch marker
+        const auto& path = event.path;
+        if (event.flags & kFSEventStreamEventFlagUnmount) {
+            if (isPathAllowedByConfig(path, false)) { rememberRetryPaths({path}); complete = false; }
+            continue;
+        }
+        if (event.flags & reconcileFlags) {
+            bool relevant = false;
+            for (const auto& root : roots) {
+                if (containsPath(path, root)) { rescanRoots.push_back(root); relevant = true; }
+            }
+            if (!relevant && isPathAllowedByConfig(path, false)) rescanRoots.push_back(path);
+            continue;
+        }
+        if (!isPathAllowedByConfig(path, false)) continue;
+        if (!config_.includeAppBundleContents && isInsideAppBundle(path)) continue;
+        struct stat st;
+        const bool exists = lstat(path.c_str(), &st) == 0;
+        const int statError = exists ? 0 : errno;
+        if (!exists) {
+            if (!rootsAvailable || (statError != ENOENT && statError != ENOTDIR)) {
+                const auto slash = path.rfind('/');
+                rememberRetryPaths({slash == 0 ? "/" : path.substr(0, slash)});
+                complete = false;
                 continue;
             }
+            if (event.flags & kFSEventStreamEventFlagItemIsDir) removedDirectories.push_back(path);
+            operations.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
+            if (config_.contentIndexingEnabled) contentUpdates.push_back({path, true});
+            continue;
+        }
+        const size_t slash = path.rfind('/');
+        const std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+        if (name.empty()) continue;
+        FileRecord record;
+        record.name = name;
+        record.path = slash == 0 ? "/" : path.substr(0, slash);
+        record.type = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? (pathEndsWithApp(path) ? 5 : 2)
+                    : S_ISLNK(st.st_mode) ? 3 : 4;
+        record.size = S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_size) : 0;
+        record.modTime = st.st_mtime; record.birthTime = st.st_birthtime; record.accessTime = st.st_atime;
+        record.inode = st.st_ino; record.devId = static_cast<int32_t>(st.st_dev);
+        const auto oldIndex = engine->indexForPath(path);
+        const bool newOrChanged = oldIndex == UINT32_MAX || !sameRecord(engine->getRecord(oldIndex), record);
+        if (newOrChanged) operations.push_back({SearchEngine::MutationOp::UPDATE, path, record});
+        // A moved-in directory may have no individual events for its descendants.
+        if ((record.type == 2 || (record.type == 5 && config_.includeAppBundleContents)) &&
+            (event.flags & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed))) {
+            rescanRoots.push_back(path);
+        }
+        if (newOrChanged && record.type == 1 && config_.contentIndexingEnabled && isPathAllowedByConfig(path, true))
+            contentUpdates.push_back({path, false});
+    }
+    engine->batchMutate(std::move(operations));
+    for (const auto& path : minimizeRescanPaths(removedDirectories)) engine->removeByPathPrefix(path);
+    const auto minimizedRescans = minimizeRescanPaths(std::move(rescanRoots));
+    if (deferRescans) {
+        if (deferredRescanPaths) {
+            deferredRescanPaths->insert(deferredRescanPaths->end(), minimizedRescans.begin(), minimizedRescans.end());
+        }
+    } else {
+        for (const auto& path : minimizedRescans) {
+            if (!reconcileRoots({path}, engine)) complete = false;
+        }
+    }
+    for (const auto& update : contentUpdates) updateContentForPath(update.first, update.second, engine);
+    if (!complete) LOG_INFO("FSWatcher", "Unreadable paths retained for scoped retry");
+    if (!deferRescans && retryPaths() != previousRetries) {
+        // Persist unfinished work before allowing the batch cursor to advance.
+        auto persistence = safePersistence();
+        if (persistence) persistence->flush(buildMetadata(), true);
+    }
+    return !shuttingDown_.load(std::memory_order_acquire);
+}
 
-            bool itemRemoved = (flags & kFSEventStreamEventFlagItemRemoved) != 0;
-            bool itemRenamed = (flags & kFSEventStreamEventFlagItemRenamed) != 0;
-
-            struct stat st;
-            bool exists = (lstat(path.c_str(), &st) == 0);
-
-            if (itemRemoved || (itemRenamed && !exists)) {
-                if (config_.contentIndexingEnabled) {
-                    contentUpdates.push_back({path, true});
-                }
-                ops.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
-                changed = true;
-            } else if (exists) {
-                std::string dirPath, fileName;
-                size_t lastSlash = path.rfind('/');
-                if (lastSlash != std::string::npos) {
-                    dirPath = path.substr(0, lastSlash);
-                    fileName = path.substr(lastSlash + 1);
-                } else {
-                    dirPath = ".";
-                    fileName = path;
-                }
-                if (fileName.empty()) continue;
-
-                uint8_t type = 4;
-                if (S_ISREG(st.st_mode))       type = 1;
-                else if (S_ISDIR(st.st_mode))   type = pathEndsWithApp(fileName) ? 5 : 2;
-                else if (S_ISLNK(st.st_mode))   type = 3;
-
-                FileRecord record;
-                record.name = fileName;
-                record.path = dirPath;
-                record.type = type;
-                record.size = S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_size) : 0;
-                record.modTime = st.st_mtime;
-                record.birthTime = st.st_birthtime;
-                record.accessTime = st.st_atime;
-                record.inode = st.st_ino;
-                record.devId = static_cast<int32_t>(st.st_dev);
-
-                ops.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record)});
-                changed = true;
-
-                if (type == 1) {
-                    if (config_.contentIndexingEnabled && isPathAllowedByConfig(path, true)) {
-                        contentUpdates.push_back({path, false});
-                    }
-                }
+void ServiceEngine::startMonitoring(uint64_t sinceEventId) {
+    if (shuttingDown_.load(std::memory_order_acquire) || isMonitoring_.load()) return;
+    std::vector<std::string> exclusions = scanConfig().excludedPaths;
+    exclusions.insert(exclusions.end(), config_.hardExcludedPaths.begin(), config_.hardExcludedPaths.end());
+    if (!config_.cachePath.empty()) exclusions.push_back(config_.cachePath);
+    watcher_->setExclusionPaths(std::move(exclusions));
+    if (sinceEventId == 0) sinceEventId = safeEventId_.load(std::memory_order_acquire);
+    if (sinceEventId == 0) sinceEventId = FileSystemWatcher::getCurrentSystemEventId();
+    watcher_->acknowledgeEventId(safeEventId_.load(std::memory_order_acquire));
+    watcher_->start(effectiveScanRoots(), sinceEventId, [this](std::vector<FileSystemWatcher::Event> events) {
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+        dispatch_sync(this->mutationQueue_, ^{
+            auto engine = this->safeEngine();
+            if (!engine || !this->applyFSEvents(events, engine)) return;
+            if (!this->checkpointBlocked_.load(std::memory_order_acquire)) {
+                uint64_t cursor = 0;
+                for (const auto& event : events) cursor = std::max(cursor, event.eventId);
+                this->safeEventId_.store(cursor, std::memory_order_release);
+                this->watcher_->acknowledgeEventId(cursor);
             }
-        }
-
-        // Apply content index updates (uses its own lock)
-        for (const auto& [path, isRemove] : contentUpdates) {
-            updateContentForPath(path, isRemove, engine);
-        }
-
-        // Apply all search engine mutations in a single lock acquisition
-        engine->batchMutate(std::move(ops));
-
-        if (!rescanDirs.empty()) {
-            scheduleRescanForPaths(rescanDirs);
-        }
-
-        if (changed && onIndexChanged) {
-            onIndexChanged();
-        }
+            if (this->onIndexChanged) this->onIndexChanged();
+        });
     });
-
-    isMonitoring_.store(true, std::memory_order_relaxed);
+    // The stream's start position may exceed the durable checkpoint after a partial
+    // scan. Persistence uses the ServiceEngine watermark in that case.
+    isMonitoring_.store(watcher_->isRunning(), std::memory_order_relaxed);
 }
 
 void ServiceEngine::stopMonitoring() {
@@ -230,6 +175,7 @@ void ServiceEngine::stopMonitoring() {
 // ═══════════════════════════════════════════════════════
 
 void ServiceEngine::scheduleRescanForPaths(const std::vector<std::string>& paths) {
+    if (shuttingDown_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(pendingRescanMutex_);
 
     pendingRescanPaths_ = mergeRescanPaths(pendingRescanPaths_, minimizeRescanPaths(paths));
@@ -257,6 +203,7 @@ void ServiceEngine::scheduleRescanForPaths(const std::vector<std::string>& paths
 }
 
 void ServiceEngine::flushPendingRescans() {
+    if (shuttingDown_.load(std::memory_order_acquire)) return;
     std::set<std::string> pathsToRescan;
     std::set<std::string> throttledPaths;
     {
@@ -324,50 +271,15 @@ void ServiceEngine::flushPendingRescans() {
 }
 
 void ServiceEngine::rescanSubtree(const std::string& dir) {
+    if (shuttingDown_.load(std::memory_order_acquire) || dir.empty() ||
+        !isPathAllowedByConfig(dir, false)) return;
     auto engine = safeEngine();
     if (!engine) return;
-
-    // Defense in depth: a subtree rescan replaces every indexed record under
-    // `dir` with a fresh scan of `dir`. If `dir` is empty, the root "/", or
-    // outside the configured scan roots, that replacement could wipe most of
-    // the index (the scan would be permission-limited). Skip such targets.
-    if (dir.empty() || dir.find_first_not_of('/') == std::string::npos) {
-        LOG_WARN("FSWatcher", "Skipping subtree rescan for unsafe target '" << dir
-                 << "' (empty or filesystem root)");
-        return;
-    }
-    if (!isPathAllowedByConfig(dir, false)) {
-        LOG_WARN("FSWatcher", "Skipping subtree rescan for '" << dir
-                 << "' (outside configured scan roots)");
-        return;
-    }
-
-    dispatch_async(mutationQueue_, ^{
-        if (shuttingDown_.load(std::memory_order_relaxed)) return;
-
-        auto scanner = std::make_shared<DirectoryScanner>();
-        scanner->scan(std::vector<std::string>{dir}, this->scanConfig());
-        auto freshRecords = scanner->takeResults();
-
-        if (shuttingDown_.load(std::memory_order_relaxed)) return;
-
-        engine->batchRescanPrefix(dir, std::move(freshRecords));
-
-        // Compact if tombstones exceed 30%
-        uint32_t total = engine->recordCount();
-        uint32_t live  = engine->liveRecordCount();
-        if (total > live && (total - live) > total * 3 / 10) {
-            auto remap = engine->compactRecords();
-            if (!remap.empty()) {
-                auto ci = safeContentIndex();
-                if (ci) {
-                    ci->remapFileIndices(remap);
-                }
-            }
-        }
-
-        if (onIndexChanged) {
-            onIndexChanged();
-        }
+    dispatch_group_async(backgroundGroup_, mutationQueue_, ^{
+        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+        this->reconcileRoots({dir}, engine);
+        auto persistence = this->safePersistence();
+        if (persistence) persistence->flush(this->buildMetadata(), true);
+        if (this->onIndexChanged) this->onIndexChanged();
     });
 }

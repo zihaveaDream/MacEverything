@@ -1,6 +1,8 @@
 #include "HttpServer.h"
+#include "HttpRequestBuffer.h"
 #include "SearchEngine.h"
 #include "ContentIndex.h"
+#include "ContentSearch.h"
 #include "Logger.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -74,6 +76,19 @@ static std::string urlDecode(const std::string& s) {
     return out;
 }
 
+static void appendDatabaseFile(std::ostringstream& json, const FileRecord& record,
+                               const std::string& databaseID, const std::string& databaseName,
+                               bool online) {
+    json << "{\"name\":\"" << jsonEscapeString(record.name) << "\""
+         << ",\"path\":\"" << jsonEscapeString(SearchEngine::makeFullPath(record.path, record.name)) << "\""
+         << ",\"type\":" << static_cast<int>(record.type)
+         << ",\"size\":" << record.size
+         << ",\"modTime\":" << record.modTime
+         << ",\"databaseID\":\"" << jsonEscapeString(databaseID) << "\""
+         << ",\"databaseName\":\"" << jsonEscapeString(databaseName) << "\""
+         << ",\"online\":" << (online ? "true" : "false") << "}";
+}
+
 // ---------------------------------------------------------------------------
 // HttpServer lifecycle
 // ---------------------------------------------------------------------------
@@ -137,7 +152,10 @@ bool HttpServer::start(uint16_t port,
         return false;
     }
 
-    port_ = port;
+    socklen_t addressLength = sizeof(addr);
+    if (::getsockname(serverFd_, reinterpret_cast<sockaddr*>(&addr), &addressLength) == 0) {
+        port_ = ntohs(addr.sin_port);
+    } else port_ = port;
     running_.store(true, std::memory_order_release);
     acceptThread_ = std::thread(&HttpServer::acceptLoop, this);
 
@@ -148,18 +166,18 @@ bool HttpServer::start(uint16_t port,
 void HttpServer::stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) return;
 
+    // Leave the descriptor value unchanged until the accept thread exits.
+    // shutdown wakes poll/accept without racing descriptor reuse after close.
+    if (serverFd_ >= 0) ::shutdown(serverFd_, SHUT_RDWR);
+    if (acceptThread_.joinable()) acceptThread_.join();
     if (serverFd_ >= 0) {
         ::close(serverFd_);
         serverFd_ = -1;
     }
-
-    if (acceptThread_.joinable()) {
-        acceptThread_.join();
-    }
     {
         std::lock_guard<std::mutex> lock(connectionThreadsMutex_);
-        for (auto& thread : connectionThreads_) {
-            if (thread.joinable()) thread.join();
+        for (auto& worker : connectionThreads_) {
+            if (worker.thread.joinable()) worker.thread.join();
         }
         connectionThreads_.clear();
     }
@@ -195,81 +213,84 @@ void HttpServer::acceptLoop() {
             break;
         }
         if (ret == 0) continue; // timeout, check running_
+        if (!running_.load(std::memory_order_acquire) || !(pfd.revents & POLLIN)) break;
 
         int clientFd = ::accept(serverFd_, nullptr, nullptr);
         if (clientFd < 0) continue;
 
         std::lock_guard<std::mutex> lock(connectionThreadsMutex_);
-        connectionThreads_.emplace_back([this, clientFd] {
-            handleConnection(clientFd);
-        });
+        for (auto it = connectionThreads_.begin(); it != connectionThreads_.end();) {
+            if (it->finished->load(std::memory_order_acquire)) {
+                it->thread.join();
+                it = connectionThreads_.erase(it);
+            } else ++it;
+        }
+        // Bound both live connections and retained thread handles.
+        if (connectionThreads_.size() >= 32) { ::close(clientFd); continue; }
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        try {
+            // Reserve before creating a joinable thread: allocation failure
+            // during push_back must never destroy a live std::thread.
+            connectionThreads_.reserve(32);
+            connectionThreads_.push_back({std::thread([this, clientFd, finished] {
+                handleConnection(clientFd);
+                finished->store(true, std::memory_order_release);
+            }), finished});
+        } catch (const std::exception& error) {
+            ::close(clientFd);
+            LOG_WARN("HttpServer", "Cannot start request worker: " << error.what());
+        }
     }
 }
 
 void HttpServer::handleConnection(int clientFd) {
-    // Set recv timeout to prevent a slow client from blocking the accept loop
-    struct timeval tv{5, 0}; // 5 seconds
-    ::setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    // Read request headers + partial body (up to 8KB initial read)
-    char buf[8192];
-    ssize_t n = ::recv(clientFd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) {
-        ::close(clientFd);
-        return;
-    }
-    buf[n] = '\0';
-
-    std::string raw(buf, static_cast<size_t>(n));
-
-    // If Content-Length header is present, ensure we have the full body
-    auto clPos = raw.find("Content-Length:");
-    if (clPos == std::string::npos) clPos = raw.find("content-length:");
-    if (clPos != std::string::npos) {
-        size_t valStart = clPos + 15; // strlen("Content-Length:")
-        while (valStart < raw.size() && raw[valStart] == ' ') ++valStart;
-        size_t valEnd = raw.find("\r\n", valStart);
-        if (valEnd != std::string::npos) {
-            std::string cl = raw.substr(valStart, valEnd - valStart);
-            char* end = nullptr;
-            errno = 0;
-            unsigned long parsed = std::strtoul(cl.c_str(), &end, 10);
-            if (errno != 0 || end == cl.c_str() || *end != '\0' || parsed > 65536UL) {
-                std::string response = errorResponse(413, "Invalid or too large Content-Length");
-                ::send(clientFd, response.data(), response.size(), 0);
-                ::close(clientFd);
-                return;
-            }
-            size_t contentLength = static_cast<size_t>(parsed);
-            size_t headerEnd = raw.find("\r\n\r\n");
-            if (headerEnd != std::string::npos) {
-                size_t bodyStart = headerEnd + 4;
-                size_t bodyHave = raw.size() - bodyStart;
-                while (bodyHave < contentLength) {
-                    char extra[4096];
-                    ssize_t m = ::recv(clientFd, extra, sizeof(extra), 0);
-                    if (m <= 0) break;
-                    raw.append(extra, static_cast<size_t>(m));
-                    bodyHave += static_cast<size_t>(m);
-                }
-            }
+    struct CloseSocket { int fd; ~CloseSocket() { ::close(fd); } } socketGuard{clientFd};
+    struct timeval timeout{5, 0};
+    ::setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#ifdef SO_NOSIGPIPE
+    int noSignal = 1;
+    ::setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, sizeof(noSignal));
+#endif
+    std::string response;
+    try {
+        HttpRequestBuffer request;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!request.complete() && !request.error()) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) break;
+            struct timeval receiveTimeout{static_cast<time_t>(remaining / 1000000),
+                static_cast<suseconds_t>(remaining % 1000000)};
+            ::setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, sizeof(receiveTimeout));
+            char bytes[8192];
+            const auto count = ::recv(clientFd, bytes, sizeof(bytes), 0);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            request.append(std::string_view(bytes, static_cast<size_t>(count)));
         }
+        if (request.error()) response = errorResponse(request.error(), "Invalid or oversized HTTP request");
+        else if (!request.complete()) response = errorResponse(408, "Incomplete HTTP request");
+        else response = route(parseRequest(request.request()));
+    } catch (const std::exception& error) {
+        LOG_WARN("HttpServer", "Request failed: " << error.what());
+        response = errorResponse(500, "Request failed");
     }
-
-    auto req = parseRequest(raw);
-    std::string response = route(req);
 
     // Send response (may need multiple writes for large payloads)
     const char* data = response.data();
     size_t remaining = response.size();
     while (remaining > 0) {
+#ifdef MSG_NOSIGNAL
+        ssize_t sent = ::send(clientFd, data, remaining, MSG_NOSIGNAL);
+#else
         ssize_t sent = ::send(clientFd, data, remaining, 0);
+#endif
+        if (sent < 0 && errno == EINTR) continue;
         if (sent <= 0) break;
         data += sent;
         remaining -= static_cast<size_t>(sent);
     }
 
-    ::close(clientFd);
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +359,8 @@ std::string HttpServer::route(const HttpRequest& req) {
             return handleRecent(req.query);
         } else if (req.path == "/api/status") {
             return handleStatus();
+        } else if (req.path == "/api/databases") {
+            return handleDatabases();
         } else if (req.path == "/api/memory") {
             return handleMemory();
         } else if (req.path == "/api/health") {
@@ -364,6 +387,13 @@ std::string HttpServer::route(const HttpRequest& req) {
 // Endpoint handlers
 // ---------------------------------------------------------------------------
 
+std::vector<IndexDatabaseSource> HttpServer::databaseSources() {
+    if (adminCallbacks_.onGetDatabases) return adminCallbacks_.onGetDatabases();
+    auto engine = getEngine_ ? getEngine_() : nullptr;
+    if (!engine) return {};
+    return {{"local", "This Mac", "/", true, false, std::move(engine)}};
+}
+
 std::string HttpServer::handleSearch(
         const std::unordered_map<std::string, std::string>& params) {
     auto qIt = params.find("q");
@@ -386,35 +416,51 @@ std::string HttpServer::handleSearch(
         useTrigram = false;
     }
 
-    auto engine = getEngine_();
-    if (!engine) return errorResponse(503, "Engine not available");
+    auto sources = databaseSources();
+    auto databaseIt = params.find("database");
+    if (databaseIt != params.end() && !databaseIt->second.empty()) {
+        std::erase_if(sources, [&](const auto& source) { return source.id != databaseIt->second; });
+        if (sources.empty()) return errorResponse(404, "Unknown database");
+    }
+    if (std::none_of(sources.begin(), sources.end(), [](const auto& source) { return bool(source.engine); }))
+        return errorResponse(503, "Engine not available");
 
     auto start = std::chrono::steady_clock::now();
     QueryTimingInfo timing;
-    auto indices = engine->query(keyword, limit, useTrigram, timing);
-
     std::ostringstream json;
     json << "{\"results\":[";
-
     bool first = true;
-    engine->forEachRecordWithPath(indices,
-        [&](uint32_t /*idx*/, const FileRecord& r, const std::string& dirPath) {
+    size_t resultCount = 0;
+    if (sources.size() == 1) {
+        // Keep per-engine timing intact for existing clients and benchmarks.
+        const auto& source = sources.front();
+        auto indices = source.engine->query(keyword, limit, useTrigram, timing);
+        source.engine->forEachRecordWithPath(indices, [&](uint32_t, const FileRecord& record, const std::string&) {
             if (!first) json << ',';
             first = false;
-            std::string fullPath = SearchEngine::makeFullPath(dirPath, r.name);
-            json << "{\"name\":\"" << jsonEscapeString(r.name) << "\""
-                 << ",\"path\":\"" << jsonEscapeString(fullPath) << "\""
-                 << ",\"type\":" << static_cast<int>(r.type)
-                 << ",\"size\":" << r.size
-                 << ",\"modTime\":" << r.modTime
-                 << "}";
+            appendDatabaseFile(json, record, source.id, source.name, source.online);
+            ++resultCount;
         });
+    } else {
+        auto results = queryIndexDatabases(sources, keyword, limit, 0, false, useTrigram);
+        for (const auto& result : results) {
+            if (!first) json << ',';
+            first = false;
+            appendDatabaseFile(json, result.record, result.databaseID, result.databaseName, result.online);
+        }
+        resultCount = results.size();
+        timing.searchPath = "multi-database";
+        timing.resultCount = static_cast<uint32_t>(resultCount);
+        for (const auto& source : sources) if (source.engine)
+            timing.totalRecords += source.engine->recordCount();
+        timing.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
 
     auto elapsed = std::chrono::steady_clock::now() - start;
     double ms = std::chrono::duration<double, std::milli>(elapsed).count();
 
     json << std::fixed << std::setprecision(2);
-    json << "],\"count\":" << indices.size()
+    json << "],\"count\":" << resultCount
          << ",\"queryTimeMs\":" << ms
          << ",\"timing\":{"
          << "\"totalMs\":" << timing.totalMs
@@ -459,22 +505,18 @@ std::string HttpServer::handleContentSearch(
     auto engine = getEngine_();
     if (!engine) return errorResponse(503, "Engine not available");
 
-    auto matches = contentIndex->query(keyword, limit);
+    auto matches = searchFileContents(*engine, *contentIndex, keyword, limit);
 
     std::ostringstream json;
     json << "{\"results\":[";
 
     bool first = true;
     for (const auto& match : matches) {
-        FileRecord rec = engine->getRecord(match.fileIndex);
-        if (rec.type == 0) continue; // tombstoned
-        std::string dirPath = engine->resolveRecordPath(match.fileIndex);
-        std::string fullPath = SearchEngine::makeFullPath(dirPath, rec.name);
 
         if (!first) json << ',';
         first = false;
-        json << "{\"fileName\":\"" << jsonEscapeString(rec.name) << "\""
-             << ",\"filePath\":\"" << jsonEscapeString(fullPath) << "\""
+        json << "{\"fileName\":\"" << jsonEscapeString(match.fileName) << "\""
+             << ",\"filePath\":\"" << jsonEscapeString(match.filePath) << "\""
              << ",\"snippet\":\"" << jsonEscapeString(match.snippet) << "\""
              << ",\"matchOffset\":" << match.matchOffset
              << "}";
@@ -494,42 +536,70 @@ std::string HttpServer::handleRecent(
         if (endptr != lIt->second.c_str() && v > 0) limit = static_cast<uint32_t>(std::min(v, 10000L));
     }
 
-    auto engine = getEngine_();
-    if (!engine) return errorResponse(503, "Engine not available");
+    auto sources = databaseSources();
+    auto databaseIt = params.find("database");
+    if (databaseIt != params.end() && !databaseIt->second.empty()) {
+        std::erase_if(sources, [&](const auto& source) { return source.id != databaseIt->second; });
+        if (sources.empty()) return errorResponse(404, "Unknown database");
+    }
+    if (std::none_of(sources.begin(), sources.end(), [](const auto& source) { return bool(source.engine); }))
+        return errorResponse(503, "Engine not available");
 
-    auto indices = engine->recentIndices(limit);
+    auto results = queryIndexDatabases(sources, "", limit, 0, true);
 
     std::ostringstream json;
     json << "{\"results\":[";
 
     bool first = true;
-    engine->forEachRecordWithPath(indices,
-        [&](uint32_t /*idx*/, const FileRecord& r, const std::string& dirPath) {
-            if (!first) json << ',';
-            first = false;
-            std::string fullPath = SearchEngine::makeFullPath(dirPath, r.name);
-            json << "{\"name\":\"" << jsonEscapeString(r.name) << "\""
-                 << ",\"path\":\"" << jsonEscapeString(fullPath) << "\""
-                 << ",\"type\":" << static_cast<int>(r.type)
-                 << ",\"size\":" << r.size
-                 << ",\"modTime\":" << r.modTime
-                 << "}";
-        });
+    for (const auto& result : results) {
+        if (!first) json << ',';
+        first = false;
+        appendDatabaseFile(json, result.record, result.databaseID, result.databaseName, result.online);
+    }
 
-    json << "],\"count\":" << indices.size() << "}";
+    json << "],\"count\":" << results.size() << "}";
     return jsonResponse(200, json.str());
 }
 
 std::string HttpServer::handleStatus() {
-    auto engine = getEngine_();
+    auto sources = databaseSources();
     auto contentIndex = getContentIndex_();
+    uint64_t records = 0, liveRecords = 0;
+    bool phase2Pending = false;
+    for (const auto& source : sources) {
+        if (!source.engine) continue;
+        records += source.engine->recordCount();
+        liveRecords += source.engine->liveRecordCount();
+        phase2Pending = phase2Pending || source.engine->isPhase2Pending();
+    }
     std::ostringstream json;
-    json << "{\"recordCount\":" << (engine ? engine->recordCount() : 0)
-         << ",\"liveRecordCount\":" << (engine ? engine->liveRecordCount() : 0)
-         << ",\"phase2Pending\":" << (engine && engine->isPhase2Pending() ? "true" : "false")
+    json << "{\"recordCount\":" << records
+         << ",\"liveRecordCount\":" << liveRecords
+         << ",\"phase2Pending\":" << (phase2Pending ? "true" : "false")
+         << ",\"databaseCount\":" << sources.size()
          << ",\"contentIndexedFileCount\":"
          << (contentIndex ? contentIndex->indexedFileCount() : 0)
          << "}";
+    return jsonResponse(200, json.str());
+}
+
+std::string HttpServer::handleDatabases() {
+    const auto sources = databaseSources();
+    std::ostringstream json;
+    json << "{\"databases\":[";
+    bool first = true;
+    for (const auto& source : sources) {
+        if (!first) json << ',';
+        first = false;
+        json << "{\"id\":\"" << jsonEscapeString(source.id) << "\""
+             << ",\"name\":\"" << jsonEscapeString(source.name) << "\""
+             << ",\"mountPath\":\"" << jsonEscapeString(source.mountPath) << "\""
+             << ",\"online\":" << (source.online ? "true" : "false")
+             << ",\"syncing\":" << (source.syncing ? "true" : "false")
+             << ",\"recordCount\":" << (source.engine ? source.engine->liveRecordCount() : 0)
+             << "}";
+    }
+    json << "],\"count\":" << sources.size() << "}";
     return jsonResponse(200, json.str());
 }
 

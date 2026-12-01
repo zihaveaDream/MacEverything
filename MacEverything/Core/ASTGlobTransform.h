@@ -25,6 +25,6 @@ inline std::unique_ptr<QueryNode> transformGlobTerms(std::unique_ptr<QueryNode> 
 
     // Change mode to GLOB and pre-compile for zero-alloc matching
     node->mode = MatchMode::GLOB;
-    node->compiledGlob = compileGlob(node->textLower);
+    node->compiledGlob = compileGlob(node->caseSensitive ? node->text : node->textLower);
     return node;
 }

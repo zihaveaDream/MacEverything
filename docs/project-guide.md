@@ -1,5 +1,7 @@
 # MacEverything 项目说明文档
 
+> 本文保留早期实现的详细说明。当前多磁盘架构、v6 持久化、全文验证流程和开发约束请优先阅读[当前项目文档](architecture-current.md)。本轮问题、修复和实际验证见[优化检查](optimization/2026-09-05-project-review.md)、[工作日志](optimization/work-log.md)、[验证记录](optimization/validation.md)。下文历史性能数字不代表本轮测试结果。
+
 > 从零开始理解 MacEverything 的完整指南
 
 ## 目录
@@ -82,7 +84,7 @@ MacEverything 是 macOS 平台上的超快文件搜索工具，灵感来自 Wind
 **职责**：多线程遍历文件系统，收集所有文件/目录的元数据。
 
 **扫描流程**：
-1. 从根目录（默认 `/`）开始，将根目录推入工作队列
+1. 将配置的起始目录推入工作队列。桌面应用默认选择常用用户目录和应用目录，可在「设置 → 索引范围」调整。
 2. 4-32 个工作线程（按 `hardware_concurrency()` 自适应）从队列中抢任务
 3. 每个线程用 `getattrlistbulk()` 批量读取目录条目，每次使用 1MB 缓冲区
 4. 发现的子目录批量推回工作队列（单次加锁，降低锁争用）
@@ -221,7 +223,7 @@ Phase 3 [unique_lock] ：原子交换新旧数据，重放 Phase 2 期间的变�
 **职责**：对文件内容建立 trigram 倒排索引，支持全文搜索。
 
 **工作流程**：
-1. 按配置的扩展名列表（默认：常见代码/文本文件）和最大文件大小（默认 1MB）过滤文件
+1. 按用户配置的扩展名列表和最大文件大小（默认 1 MB）过滤文件。首次使用时扩展名列表为空，配置入口见[全文搜索说明](../README.md#搜文件内容)。
 2. 读取文件前 8KB 检测二进制文件（有 NUL 字节则跳过）
 3. 提取文件内容的所有 trigram，使用 `thread_local` 位图（2^24 位 = 2MB）去重
 4. 计算 FNV-1a 64位哈希，用于变更检测（增量重索引时跳过未修改文件）
@@ -641,43 +643,13 @@ Phase 2 是最耗时的部分（可能数秒），但不持有任何锁，查询
 
 ### 8.1 HTTP Server
 
-**绑定**：`127.0.0.1:19860`（仅本地访问）
+HTTP 服务绑定本机 `127.0.0.1`，默认端口为 `19860`，可在设置中修改。监听线程通过 `poll()` 接受连接，最多同时使用 32 个连接工作线程。
 
-**线程模型**：单线程 `poll()` 循环，每次处理一个连接。查询内部通过 GCD 并行化。
-
-| 端点 | 方法 | 参数 | 说明 |
-|------|------|------|------|
-| `/search` | GET | `q`(关键词), `max`(数量) | 文件名搜索 |
-| `/search/content` | GET | `q`(关键词), `max`(数量) | 内容搜索 |
-| `/recent` | GET | `count`(数量) | 最近修改的文件 |
-| `/status` | GET | — | 扫描/同步/监控状态 |
-| `/health` | GET | — | 健康检查 |
-| `/admin/rebuild-index` | POST | — | 重建文件名索引 |
-| `/admin/rebuild-content-index` | POST | — | 重建内容索引 |
-| `/admin/content-config` | GET/POST | JSON body | 内容索引配置 |
-
-**响应格式**：JSON，包含 `queryTimeMs` 字段显示查询耗时。
-
-**安全**：
-- 仅绑定 127.0.0.1
-- 5 秒 `SO_RCVTIMEO` 超时
-- 64KB 请求体上限
-- 10,000 结果上限
-- 端口冲突自动重试（最多 5 次）
+文件搜索和内容搜索分别使用 `GET /api/search` 和 `GET /api/search/content`，两者都以 `q` 传入查询。搜索与 `GET /api/recent` 均以 `limit` 控制返回条数，默认 100，上限 10,000。文件搜索响应中的 `queryTimeMs` 给出查询耗时。调用示例见 [README 的本机 HTTP API](../README.md#本机-http-api)，管理接口与错误响应见[当前接口说明](architecture-current.md#http-接口与错误)。
 
 ### 8.2 MCP Server
 
-**协议**：JSON-RPC 2.0 over stdio
-
-**工具**：
-| 工具名 | 功能 |
-|--------|------|
-| `search_files` | 文件名搜索 |
-| `search_content` | 内容搜索 |
-| `recent_files` | 最近修改文件 |
-| `index_status` | 索引状态 |
-
-**实现**：作为 HTTP 代理，将 MCP 请求转换为 HTTP 调用发送到 `localhost:19860`。
+客户端通过标准输入输出与 `MacEverythingMCP` 交换 JSON-RPC 2.0 消息。它将工具调用转发给本机 HTTP 服务，手工启动时可用 `--port` 指定与该服务相同的端口。支持的客户端、配置入口和工具清单见 [README 的 MCP 说明](../README.md#mcp)。
 
 ---
 
@@ -686,16 +658,16 @@ Phase 2 是最耗时的部分（可能数秒），但不持有任何锁，查询
 ### 9.1 搜索界面
 
 - **Alfred 风格**搜索框，全局热键唤起（默认 Option+Space）
-- **Ghost text 自动补全**：基于搜索历史的前缀匹配（最频繁 > 最近使用）
+- **自动补全**优先推荐匹配前缀的搜索历史，按使用次数和最近使用时间排序，也可补全内置查询关键词。按 Tab 接受建议。
 - **去抖动**：文件名搜索 80ms，内容搜索 300ms
-- **分页**：`pageSize=100`，`maxResults=10,000`，`LazyVStack` + `onAppear` 触发加载更多
+- **文件结果分页**每次加载 100 项。文件搜索上限默认 10,000，最近更改上限默认 100，两者可分别设置。
 - **搜索取消**：`searchGeneration` 计数器，新搜索自动取消旧搜索
 
 ### 9.2 结果展示
 
 - **文件图标缓存**：`NSCache`，500 图标上限，按扩展名/路径/类型分级缓存
 - **关键词高亮**：大小写不敏感匹配，命中片段加粗 + 强调色
-- **交互**：双击打开、Cmd+Click 在 Finder 中显示、右键菜单（打开/显示/复制路径）、拖放支持
+- 文件名列表中双击打开，按住 Cmd 双击可在 Finder 中定位。按住 Cmd 单击可增减选中项，按住 Shift 单击可连续选择。全文结果支持按住 Cmd 单击定位。右键菜单还可复制文件、文件名或路径。预览、重命名及其他操作见 [README](../README.md)。
 
 ### 9.3 刷新节流
 
@@ -710,19 +682,7 @@ Phase 2 是最耗时的部分（可能数秒），但不持有任何锁，查询
 
 ### 10.1 构建
 
-```bash
-# 构建 Release
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-  xcodebuild -project MacEverything.xcodeproj \
-  -scheme MacEverything -configuration Release build SYMROOT=build
-
-# 打包 DMG
-hdiutil create -volname MacEverything \
-  -srcfolder build/Release/MacEverything.app \
-  -ov -format UDZO MacEverything.dmg
-```
-
-**环境要求**：macOS 13+, Xcode 15+
+当前应用要求 macOS 14 或更高版本。构建需要完整的 Xcode 15 或更高版本、RE2 和 Abseil。发布脚本调用本机 `xcodebuild` 和 `scripts/create-dmg.sh`，将 DMG 写入 `artifacts/`。分架构构建命令见 [README 的开发与验证](../README.md#开发与验证)。
 
 ### 10.2 测试
 
@@ -848,5 +808,5 @@ make benchmark     # 性能基准测试
 | 内容索引最大文件 | 1MB | 默认值，可配置 |
 | 日志文件大小 | 5MB | 超出后轮转，保留 3 个备份 |
 | 图标缓存上限 | 500 | NSCache 限制 |
-| 搜索历史上限 | 200 条 | UserDefaults JSON 编码 |
+| 搜索历史上限 | 默认 200 条，可设为 0–5,000 条 | UserDefaults JSON 编码 |
 | 查询取消检查频率 | 每 1024 次 | `queryGeneration_` 检查间隔 |

@@ -89,6 +89,7 @@ struct AppSettingsSnapshot {
     var indexAppBundleContents: Bool
     var refreshMode: RefreshMode
     var startupDisplayMode: StartupDisplayMode
+    var recentItemsLimit: Int
     var autoResetQuickFilterOnEmptyResults: Bool
     var searchAsYouType: Bool
     var defaultRegex: Bool
@@ -143,6 +144,7 @@ final class AppSettings: ObservableObject {
         static let indexSystemFiles = "settings.indexSystemFiles"
         static let indexAppBundleContents = "settings.indexAppBundleContents"
         static let refreshMode = "settings.refreshMode"
+        static let recentItemsLimit = "settings.recentItemsLimit"
         static let startupDisplayMode = "settings.startupDisplayMode"
         static let autoResetQuickFilterOnEmptyResults = "settings.autoResetQuickFilterOnEmptyResults"
         static let searchAsYouType = "settings.searchAsYouType"
@@ -196,6 +198,13 @@ final class AppSettings: ObservableObject {
     @Published var indexAppBundleContents: Bool { didSet { save(indexAppBundleContents, Key.indexAppBundleContents) } }
     @Published var refreshMode: RefreshMode { didSet { save(refreshMode.rawValue, Key.refreshMode) } }
     @Published var startupDisplayMode: StartupDisplayMode { didSet { save(startupDisplayMode.rawValue, Key.startupDisplayMode) } }
+    @Published var recentItemsLimit: Int {
+        didSet {
+            let value = clamped(recentItemsLimit, 100, 10_000)
+            if value != recentItemsLimit { recentItemsLimit = value }
+            save(value, Key.recentItemsLimit)
+        }
+    }
     @Published var autoResetQuickFilterOnEmptyResults: Bool { didSet { save(autoResetQuickFilterOnEmptyResults, Key.autoResetQuickFilterOnEmptyResults) } }
     @Published var searchAsYouType: Bool { didSet { save(searchAsYouType, Key.searchAsYouType) } }
     @Published var defaultRegex: Bool { didSet { save(defaultRegex, Key.defaultRegex) } }
@@ -292,6 +301,7 @@ final class AppSettings: ObservableObject {
         indexAppBundleContents = defaults.object(forKey: Key.indexAppBundleContents) as? Bool ?? false
         refreshMode = RefreshMode(rawValue: defaults.string(forKey: Key.refreshMode) ?? "") ?? .realtime
         startupDisplayMode = StartupDisplayMode(rawValue: defaults.string(forKey: Key.startupDisplayMode) ?? "") ?? .recent
+        recentItemsLimit = clamped(defaults.object(forKey: Key.recentItemsLimit) as? Int ?? 100, 100, 10_000)
         autoResetQuickFilterOnEmptyResults = defaults.object(forKey: Key.autoResetQuickFilterOnEmptyResults) as? Bool ?? true
         searchAsYouType = defaults.object(forKey: Key.searchAsYouType) as? Bool ?? true
         defaultRegex = defaults.object(forKey: Key.defaultRegex) as? Bool ?? false
@@ -347,6 +357,7 @@ final class AppSettings: ObservableObject {
             indexAppBundleContents: indexAppBundleContents,
             refreshMode: refreshMode,
             startupDisplayMode: startupDisplayMode,
+            recentItemsLimit: clamped(recentItemsLimit, 100, 10_000),
             autoResetQuickFilterOnEmptyResults: autoResetQuickFilterOnEmptyResults,
             searchAsYouType: searchAsYouType,
             defaultRegex: defaultRegex,
@@ -403,6 +414,7 @@ final class AppSettings: ObservableObject {
 
     func clearSearchHistory() {
         UserDefaults.standard.removeObject(forKey: SearchHistoryStore.defaultsKey)
+        NotificationCenter.default.post(name: SearchHistoryStore.didClear, object: nil)
     }
 
     private func migrateSettingsIfNeeded() {
@@ -527,16 +539,7 @@ final class AppSettings: ObservableObject {
 }
 
 func normalizedPaths(_ paths: [String]) -> [String] {
-    var seen = Set<String>()
-    var result: [String] = []
-    for raw in paths {
-        let expanded = (raw as NSString).expandingTildeInPath
-        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
-        guard !standardized.isEmpty, !seen.contains(standardized) else { continue }
-        seen.insert(standardized)
-        result.append(standardized)
-    }
-    return result
+    SearchInput.absolutePaths(paths)
 }
 
 func sortedSettingsList(_ values: [String]) -> [String] {

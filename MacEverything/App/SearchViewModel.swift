@@ -4,13 +4,16 @@ import AppKit
 import os
 
 struct FileItem: Identifiable {
-    let id: String      // path-based stable ID
+    let id: String      // database + path-based stable ID
     let index: UInt32   // engine index for record lookup
     let name: String
     let path: String
     let type: UInt8
     let size: UInt64
     let modTime: time_t
+    let databaseID: String
+    let databaseName: String
+    let online: Bool
 
     var fullPath: String {
         (path as NSString).appendingPathComponent(name)
@@ -21,6 +24,46 @@ struct FileItem: Identifiable {
         let ext = (name as NSString).pathExtension.lowercased()
         if ext.isEmpty, name.hasSuffix(".app") { return "app" }
         return ext
+    }
+}
+
+/// Check the current volume identity before touching a path: another disk may
+/// have appeared at the same mount point since these search results were read.
+@MainActor
+enum IndexedFileAccess {
+    static func isAvailable(_ item: FileItem, databases: [MEIndexDatabase]) -> Bool {
+        guard item.online,
+              let database = databases.first(where: { $0.identifier == item.databaseID }),
+              database.online else { return false }
+        if database.identifier == "local" { return true }
+        let root = database.mountPath
+        return !root.isEmpty && (item.fullPath == root || item.fullPath.hasPrefix(root + "/"))
+    }
+
+    static func validate(_ items: [FileItem], showAlert: Bool = true) -> Bool {
+        guard !items.isEmpty else { return true }
+        let databases = MacSearchBridge.shared().indexDatabases()
+        // The catalog updates asynchronously. Check the actual mounted volume
+        // for user actions so a newly attached same-name disk cannot substitute.
+        var verifiedVolumes: [String: Bool] = ["local": true]
+        func mountedIdentityMatches(_ item: FileItem) -> Bool {
+            if let verified = verifiedVolumes[item.databaseID] { return verified }
+            guard let database = databases.first(where: { $0.identifier == item.databaseID }) else { return false }
+            let verified = MacSearchBridge.shared().isDatabaseAvailable(database.identifier)
+            verifiedVolumes[item.databaseID] = verified
+            return verified
+        }
+        guard let unavailable = items.first(where: { !isAvailable($0, databases: databases) || !mountedIdentityMatches($0) }) else {
+            return true
+        }
+        if showAlert {
+            let alert = NSAlert()
+            alert.messageText = L10n.tr("Disk is offline")
+            alert.informativeText = L10n.tr("Connect %@ and refresh the search to open or change its files. Its saved index is still searchable.", unavailable.databaseName)
+            alert.addButton(withTitle: L10n.tr("OK"))
+            alert.runModal()
+        }
+        return false
     }
 }
 
@@ -74,9 +117,10 @@ struct ContentFileItem: Identifiable {
 
 nonisolated private func fileItem(from result: MEFileResult) -> FileItem {
     FileItem(
-        id: (result.path as NSString).appendingPathComponent(result.name), index: 0,
+        id: result.databaseID + ":" + (result.path as NSString).appendingPathComponent(result.name), index: 0,
         name: result.name, path: result.path,
-        type: result.type, size: result.size, modTime: result.modTime
+        type: result.type, size: result.size, modTime: result.modTime,
+        databaseID: result.databaseID, databaseName: result.databaseName, online: result.online
     )
 }
 
@@ -87,12 +131,12 @@ nonisolated private func isAllowedContentSearchPath(
 ) -> Bool {
     let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
     let insideRoot = standardizedRoots.isEmpty || standardizedRoots.contains { root in
-        standardizedPath == root || standardizedPath.hasPrefix(root + "/")
+        SearchInput.contains(path: standardizedPath, in: root)
     }
     guard insideRoot else { return false }
 
     for excluded in standardizedExcluded {
-        if standardizedPath == excluded || standardizedPath.hasPrefix(excluded + "/") {
+        if SearchInput.contains(path: standardizedPath, in: excluded) {
             return false
         }
     }
@@ -115,6 +159,7 @@ final class SearchServiceModel: ObservableObject {
     @Published var contentIndexedCount: UInt32 = 0
     @Published var contentIndexStorageBytes: UInt64 = 0
     @Published var isSyncing: Bool = false
+    @Published var indexDatabases: [MEIndexDatabase] = []
 
     private let bridge = MacSearchBridge.shared()
     private let settings = AppSettings.shared
@@ -124,7 +169,8 @@ final class SearchServiceModel: ObservableObject {
 
     private static let indexChangeThrottleNs: UInt64 = 5_000_000_000 // 5 seconds
 
-    private init() {
+    init(startImmediately: Bool = true) {
+        guard startImmediately else { return }
         notificationObservers.append(NotificationCenter.default.addObserver(forName: .rebuildIndex, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.rebuildIndex()
@@ -198,6 +244,7 @@ final class SearchServiceModel: ObservableObject {
                 self.scanComplete = true
                 self.isMonitoring = self.bridge.isMonitoring
                 self.isSyncing = self.bridge.isSyncing
+                self.indexDatabases = self.bridge.indexDatabases()
                 self.refreshContentIndexInfo()
                 NotificationCenter.default.post(name: .searchServiceDidRefresh, object: nil)
             }
@@ -235,16 +282,19 @@ final class SearchServiceModel: ObservableObject {
         isMonitoring = false
         isSyncing = false
 
-        try? FileManager.default.removeItem(atPath: SearchViewModel.cachePath)
-        try? FileManager.default.removeItem(atPath: SearchViewModel.walPath)
-        try? FileManager.default.removeItem(atPath: SearchViewModel.pagesPath)
-        try? FileManager.default.removeItem(atPath: SearchViewModel.ptablePath)
-        try? FileManager.default.removeItem(atPath: SearchViewModel.v6Path)
-        try? FileManager.default.removeItem(atPath: SearchViewModel.contentIndexPath)
-        try? FileManager.default.removeItem(atPath: SearchViewModel.contentWalPath)
-
+        isScanning = true
+        scannedCount = 0
         applyRuntimeConfiguration()
-        startIncremental()
+        bridge.startScan(from: "/") { [weak self] count in
+            Task { @MainActor in
+                guard let self else { return }
+                self.totalRecords = count
+                self.isScanning = false
+                self.isLoadingIndex = false
+                self.scanComplete = true
+                self.performIndexRefresh()
+            }
+        }
         NotificationCenter.default.post(name: .searchServiceDidRefresh, object: nil)
     }
 
@@ -268,6 +318,15 @@ final class SearchServiceModel: ObservableObject {
         NotificationCenter.default.post(name: .searchServiceDidRefresh, object: nil)
     }
 
+    func deleteDatabase(_ identifier: String, completion: @escaping (Bool) -> Void) {
+        bridge.deleteIndexDatabase(identifier) { [weak self] success in
+            Task { @MainActor in
+                self?.performIndexRefresh()
+                completion(success)
+            }
+        }
+    }
+
     func refreshContentIndexInfo() {
         let fileManager = FileManager.default
         let paths = [SearchViewModel.contentIndexPath, SearchViewModel.contentWalPath]
@@ -289,8 +348,18 @@ final class SearchServiceModel: ObservableObject {
     }
 
     private func onIndexChanged() {
-        if refreshThrottle.indexChanged() {
+        let databases = bridge.indexDatabases()
+        let signature: (MEIndexDatabase) -> String = {
+            "\($0.identifier)|\($0.name)|\($0.mountPath)|\($0.online)"
+        }
+        let availabilityChanged = databases.map(signature) != indexDatabases.map(signature)
+        let refreshAllowed = refreshThrottle.indexChanged()
+        if availabilityChanged || refreshAllowed {
+            // Disk attachment changes must reach the UI immediately, including
+            // when the window was unfocused and ordinary file changes throttled.
             performIndexRefresh()
+        }
+        if refreshAllowed {
             scheduleCooldown()
         }
     }
@@ -312,6 +381,7 @@ final class SearchServiceModel: ObservableObject {
         indexMemoryBytes = bridge.indexMemoryApproxBytes()
         isMonitoring = bridge.isMonitoring
         isSyncing = bridge.isSyncing
+        indexDatabases = bridge.indexDatabases()
         refreshContentIndexInfo()
         NotificationCenter.default.post(name: .searchServiceDidRefresh, object: nil)
     }
@@ -319,12 +389,33 @@ final class SearchServiceModel: ObservableObject {
 
 @MainActor
 class SearchViewModel: ObservableObject {
-    @Published var searchText: String = ""
+    @Published var searchText: String = "" {
+        didSet {
+            guard searchText != oldValue else { return }
+            onSearchTextChanged()
+        }
+    }
+
+    var tabTitle: String {
+        let query = SearchInput.normalized(searchText)
+        guard !query.isEmpty else { return L10n.tr("New Tab") }
+        return query.count > 24 ? String(query.prefix(24)) + "..." : query
+    }
     @Published var displayItems: [FileItem] = []
-    @Published var totalMatches: Int = 0
+    @Published private var resultCount: Int = 0
+    // Recent items are a bounded default list, not matches from a search.
+    // Derive this at the presentation boundary so sorting, filtering and
+    // deletion cannot accidentally publish the recent-list size as matches.
+    var totalMatches: Int {
+        guard !showingRecent, !SearchInput.normalized(searchText).isEmpty else { return 0 }
+        return resultCount
+    }
+    var recentItemCount: Int { showingRecent ? resultCount : 0 }
     @Published var resultLimitReached: Bool = false
     @Published var queryTimeMs: Double = 0
     @Published var isLoadingMore: Bool = false
+    @Published private(set) var isSearching = false
+    @Published private(set) var awaitingSubmission = false
     @Published var showingRecent: Bool = false
     @Published var isContentSearch: Bool = false
     @Published var contentResults: [ContentFileItem] = []
@@ -337,22 +428,28 @@ class SearchViewModel: ObservableObject {
     @Published var pathFilter: String = ""
     @Published var findbarFilter: String = ""
     @Published var showFindbar: Bool = false
+    @Published var selectedDatabaseID: String = ""
 
     @Published var highlightHints: [HighlightHint] = []
 
-    private let bridge = MacSearchBridge.shared()
-    private let service: SearchServiceModel
+    private let bridge: MacSearchBridge
+    let service: SearchServiceModel
     private let settings = AppSettings.shared
-    let historyStore = SearchHistoryStore()
+    let historyStore = SearchHistoryStore {
+        let settings = AppSettings.shared.snapshot
+        return (settings.searchHistoryEnabled, settings.searchHistoryLimit)
+    }
     private let searchOptions = SearchOptions.shared
     private var searchTask: Task<Void, Never>?
     private var recentTask: Task<Void, Never>?
+    private var activeQueryTask: Task<Void, Never>?
     private var settledTask: Task<Void, Never>?
     private var optionsSink: AnyCancellable?
-    private var cachedResults: [MEFileResult] = []
     private var sourceItems: [FileItem] = []
+    private var sourceContentResults: [ContentFileItem] = []
     private var cachedItems: [FileItem] = []
-    private var loadedCount: Int = 0
+    private var pageCursor = ResultPageCursor()
+    private var loadedCount: Int { pageCursor.count }
     private var searchGeneration: UInt64 = 0
     private let sessionId: UInt64
     private var allowQuickFilterAutoResetForCurrentSearch = false
@@ -361,9 +458,9 @@ class SearchViewModel: ObservableObject {
 
     static var cacheDir: String {
         let base = NSSearchPathForDirectoriesInDomains(
-            .cachesDirectory, .userDomainMask, true
+            .applicationSupportDirectory, .userDomainMask, true
         ).first ?? NSTemporaryDirectory()
-        let appCache = (base as NSString).appendingPathComponent("com.maceverything.app")
+        let appCache = (base as NSString).appendingPathComponent("com.maceverything.app/local")
         try? FileManager.default.createDirectory(
             atPath: appCache, withIntermediateDirectories: true
         )
@@ -398,8 +495,9 @@ class SearchViewModel: ObservableObject {
         return (cacheDir as NSString).appendingPathComponent("content_index.wal")
     }
 
-    init() {
-        self.service = SearchServiceModel.shared
+    init(service: SearchServiceModel? = nil, bridge: MacSearchBridge = .shared()) {
+        self.service = service ?? .shared
+        self.bridge = bridge
         self.sessionId = Self.nextSessionId()
         optionsSink = searchOptions.objectWillChange.sink { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -413,16 +511,14 @@ class SearchViewModel: ObservableObject {
     }
 
     private func onSearchOptionsChanged() {
-        guard service.scanComplete, !searchText.isEmpty, !isContentSearch else { return }
-        searchTask?.cancel()
-        searchGeneration &+= 1
-        bridge.cancelSession(sessionId)
+        guard service.scanComplete, !awaitingSubmission, !SearchInput.normalized(searchText).isEmpty, !isContentSearch else { return }
+        cancelPendingSearch()
         updateHighlightHints()
         performSearch(searchText)
     }
 
     private func updateHighlightHints() {
-        let query = composedQuery(for: searchText)
+        let query = SearchInput.contentKeyword(searchText).map(SearchInput.quoted) ?? composedQuery(for: searchText)
         guard !query.isEmpty else { highlightHints = []; return }
         highlightHints = bridge.parseHighlightHints(query).map { HighlightHint(from: $0) }
     }
@@ -436,28 +532,36 @@ class SearchViewModel: ObservableObject {
         }
     }
 
-    func onSearchTextChanged() {
-        searchTask?.cancel()
-        recentTask?.cancel()
-        searchGeneration &+= 1
-        isLoadingMore = false
+    private func onSearchTextChanged() {
+        cancelPendingSearch()
+        settledTask?.cancel()
+        awaitingSubmission = false
+        sourceItems = []
+        cachedItems = []
+        displayItems = []
+        contentResults = []
+        sourceContentResults = []
+        pageCursor.reset(total: 0)
+        resultCount = 0
+        resultLimitReached = false
+        queryTimeMs = 0
         clearSelection()
         updateHighlightHints()
-        let text = searchText
+        let text = SearchInput.normalized(searchText)
         allowQuickFilterAutoResetForCurrentSearch = true
 
         if text.isEmpty {
-            totalMatches = 0
+            resultCount = 0
             resultLimitReached = false
             queryTimeMs = 0
-            cachedResults = []
             sourceItems = []
             cachedItems = []
-            loadedCount = 0
+            pageCursor.reset(total: 0)
             displayItems = []
             showingRecent = false
             isContentSearch = false
             contentResults = []
+            sourceContentResults = []
             contentKeyword = "" // H-9: reset cached keyword
             ghostSuggestion = nil
             settledTask?.cancel()
@@ -478,26 +582,29 @@ class SearchViewModel: ObservableObject {
         }
         showingRecent = false
 
+        isContentSearch = SearchInput.contentKeyword(text) != nil
+        contentKeyword = SearchInput.contentKeyword(text) ?? ""
         guard settings.snapshot.searchAsYouType else {
+            awaitingSubmission = true
             updateGhostSuggestion()
             return
         }
+        isSearching = true
 
-        let lowerText = text.lowercased()
-        if lowerText.hasPrefix("infile:"), settings.snapshot.contentIndexingEnabled {
+        if let keyword = SearchInput.contentKeyword(text) {
             isContentSearch = true
             displayItems = []
-            cachedResults = []
             sourceItems = []
             cachedItems = []
-            loadedCount = 0
+            pageCursor.reset(total: 0)
             clearSelection()
 
-            let keyword = String(text.dropFirst(7))
             contentKeyword = keyword // H-9: cache computed keyword
             guard !keyword.isEmpty else {
+                isSearching = false
                 contentResults = []
-                totalMatches = 0
+                sourceContentResults = []
+                resultCount = 0
                 resultLimitReached = false
                 queryTimeMs = 0
                 return
@@ -512,6 +619,7 @@ class SearchViewModel: ObservableObject {
         } else {
             isContentSearch = false
             contentResults = []
+            sourceContentResults = []
             contentKeyword = "" // H-9: reset cached keyword
 
             searchTask = Task { @MainActor in
@@ -527,17 +635,23 @@ class SearchViewModel: ObservableObject {
     }
 
     private func performSearch(_ keyword: String) {
+        awaitingSubmission = false
+        isSearching = true
         let bridge = self.bridge
         let maxResults = self.maxResults
         let pageSize = Self.pageSize
         let gen = searchGeneration
         let sessionId = self.sessionId
+        let databaseID = selectedDatabaseID
         let query = composedQuery(for: keyword)
         applyUICommands(from: query)
-        Task.detached { [weak self] in
+        activeQueryTask?.cancel()
+        activeQueryTask = Task.detached { [weak self] in
+            guard !Task.isCancelled else { return }
             let start = CFAbsoluteTimeGetCurrent()
             // P-4: Use batch method — single engine lock, no NSNumber boxing
-            let results = bridge.queryResults(query, maxResults: maxResults, sessionId: sessionId)
+            let results = bridge.queryResults(query, maxResults: maxResults, sessionId: sessionId, databaseID: databaseID)
+            guard !Task.isCancelled else { return }
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
             var items: [FileItem] = []
             items.reserveCapacity(results.count)
@@ -547,7 +661,8 @@ class SearchViewModel: ObservableObject {
             let finalItems = items
 
             await MainActor.run { [weak self] in
-                guard let self, self.searchGeneration == gen else { return }
+                guard let self, self.searchGeneration == gen, !Task.isCancelled else { return }
+                self.isSearching = false
                 if finalItems.isEmpty,
                    self.quickFilter != .all,
                    self.settings.snapshot.autoResetQuickFilterOnEmptyResults,
@@ -557,10 +672,9 @@ class SearchViewModel: ObservableObject {
                     return
                 }
                 self.allowQuickFilterAutoResetForCurrentSearch = false
-                self.cachedResults = results
                 self.sourceItems = finalItems
                 self.applySortedResults(pageSize: pageSize)
-                self.totalMatches = self.cachedItems.count
+                self.resultCount = self.cachedItems.count
                 self.resultLimitReached = results.count >= Int(maxResults)
                 self.queryTimeMs = elapsed
             }
@@ -568,19 +682,35 @@ class SearchViewModel: ObservableObject {
     }
 
     private func performContentSearch(_ keyword: String) {
+        awaitingSubmission = false
+        guard contentSearchAvailableForSelection, settings.snapshot.contentIndexingEnabled, !keyword.isEmpty else {
+            isSearching = false
+            clearContentResults()
+            contentKeyword = keyword
+            return
+        }
         let bridge = self.bridge
         let gen = searchGeneration
+        isSearching = true
         let snapshot = settings.snapshot
+        let contentLimit = min(self.maxResults, 200)
+        let sessionId = self.sessionId
         let stdRoots = snapshot.contentSearchRoots.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
         let stdExcluded = snapshot.contentSearchExcludedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
-        Task.detached { [weak self] in
+        activeQueryTask?.cancel()
+        activeQueryTask = Task.detached { [weak self] in
+            guard !Task.isCancelled else { return }
             let start = CFAbsoluteTimeGetCurrent()
-            let results = bridge.queryContent(keyword, maxResults: 200)
+            let results = bridge.queryContent(keyword, maxResults: contentLimit, roots: stdRoots, excludedPaths: stdExcluded + ["/Volumes"], sessionId: sessionId)
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
 
             var items: [ContentFileItem] = []
             items.reserveCapacity(results.count)
             for r in results {
+                guard !Task.isCancelled else { return }
+                // Content indices are currently local-only. Old aggregate
+                // snapshots can still contain removable-volume paths.
+                guard r.filePath != "/Volumes", !r.filePath.hasPrefix("/Volumes/") else { continue }
                 guard isAllowedContentSearchPath(
                     r.filePath,
                     standardizedRoots: stdRoots,
@@ -599,38 +729,52 @@ class SearchViewModel: ObservableObject {
 
             await MainActor.run { [weak self] in
                 guard let self, self.searchGeneration == gen else { return }
-                self.contentResults = finalItems
-                self.totalMatches = finalItems.count
-                self.resultLimitReached = false
+                self.isSearching = false
+                self.sourceContentResults = finalItems
+                self.applyContentFilter()
+                self.resultLimitReached = results.count >= Int(contentLimit)
                 self.queryTimeMs = elapsed
             }
         }
     }
 
     func loadMore() {
-        guard !isLoadingMore else { return }
-        guard loadedCount < cachedItems.count else { return }
-
+        guard !isLoadingMore, loadedCount < cachedItems.count else { return }
         isLoadingMore = true
-        let currentLoaded = loadedCount
-        let pageSize = Self.pageSize
-        let gen = searchGeneration
+        // Already on MainActor: no deferred task may capture an obsolete cursor.
+        let range = pageCursor.next(total: cachedItems.count, pageSize: Self.pageSize)
+        displayItems.append(contentsOf: cachedItems[range])
+        isLoadingMore = false
+    }
 
-        Task { @MainActor [weak self] in
-            guard let self, self.searchGeneration == gen else {
-                self?.isLoadingMore = false
-                return
-            }
-            let nextEnd = min(currentLoaded + pageSize, self.cachedItems.count)
-            self.displayItems.append(contentsOf: self.cachedItems[currentLoaded..<nextEnd])
-            self.loadedCount = nextEnd
-            self.isLoadingMore = false
-        }
+    func cancelPendingSearch() {
+        searchTask?.cancel()
+        recentTask?.cancel()
+        activeQueryTask?.cancel()
+        searchGeneration &+= 1
+        bridge.cancelSession(sessionId)
+        isSearching = false
+        isLoadingMore = false
+    }
+
+    func onHistoryCleared() {
+        settledTask?.cancel()
+        ghostSuggestion = nil
+    }
+
+    deinit {
+        searchTask?.cancel()
+        recentTask?.cancel()
+        activeQueryTask?.cancel()
+        settledTask?.cancel()
+        bridge.cancelSession(sessionId)
     }
 
     func clearContentResults() {
+        cancelPendingSearch()
         contentResults = []
-        totalMatches = 0
+        sourceContentResults = []
+        resultCount = 0
         resultLimitReached = false
         queryTimeMs = 0
         if isContentSearch {
@@ -642,9 +786,11 @@ class SearchViewModel: ObservableObject {
         recentTask?.cancel()
         let bridge = self.bridge
         let gen = searchGeneration
+        let databaseID = selectedDatabaseID
+        let limit = UInt32(settings.recentItemsLimit)
         recentTask = Task.detached { [weak self] in
             // P-4: Use batch method — single engine lock, no NSNumber boxing
-            let results = bridge.recentResults(100)
+            let results = bridge.recentResults(limit, databaseID: databaseID)
             var items: [FileItem] = []
             items.reserveCapacity(results.count)
             for r in results {
@@ -653,14 +799,13 @@ class SearchViewModel: ObservableObject {
             }
             let finalItems = items
             await MainActor.run { [weak self] in
-                guard let self, self.searchGeneration == gen else { return }
-                self.cachedResults = results
+                guard let self, self.searchGeneration == gen, !Task.isCancelled else { return }
+                self.showingRecent = true
                 let quickFilteredItems = self.filteredByQuickFilter(finalItems)
                 self.sourceItems = quickFilteredItems
                 self.applySortedResults(pageSize: Self.pageSize)
-                self.totalMatches = self.cachedItems.count
+                self.resultCount = self.cachedItems.count
                 self.resultLimitReached = false
-                self.showingRecent = true
                 self.queryTimeMs = 0
             }
         }
@@ -727,10 +872,27 @@ class SearchViewModel: ObservableObject {
         selectionAnchorID = nil
     }
 
+    func selectContent(_ item: ContentFileItem) {
+        selectedItemID = item.id
+        selectedItemIDs = [item.id]
+        selectionAnchorID = item.id
+    }
+
+    var selectedContentItem: ContentFileItem? {
+        contentResults.first { $0.id == selectedItemID }
+    }
+
     func selectNext() -> Bool {
+        if isContentSearch {
+            guard !contentResults.isEmpty else { return false }
+            let next = contentResults.firstIndex { $0.id == selectedItemID }.map { min($0 + 1, contentResults.count - 1) } ?? 0
+            selectContent(contentResults[next])
+            return true
+        }
         guard !displayItems.isEmpty else { return false }
         if let currentID = selectedItemID,
            let idx = displayItems.firstIndex(where: { $0.id == currentID }) {
+            if idx == displayItems.count - 1 && hasMoreResults { loadMore() }
             let nextIdx = min(idx + 1, displayItems.count - 1)
             select(displayItems[nextIdx])
         } else {
@@ -740,6 +902,13 @@ class SearchViewModel: ObservableObject {
     }
 
     func selectPrevious() -> Bool {
+        if isContentSearch {
+            guard !contentResults.isEmpty else { return false }
+            let index = contentResults.firstIndex { $0.id == selectedItemID } ?? contentResults.count
+            guard index > 0 else { return false }
+            selectContent(contentResults[index - 1])
+            return true
+        }
         guard !displayItems.isEmpty else { return false }
         if let currentID = selectedItemID,
            let idx = displayItems.firstIndex(where: { $0.id == currentID }) {
@@ -752,6 +921,13 @@ class SearchViewModel: ObservableObject {
     }
 
     func openSelectedOrFirst() {
+        guard !isSearching, !awaitingSubmission else { return }
+        if isContentSearch {
+            if let item = selectedContentItem ?? contentResults.first {
+                FileActions.open(URL(fileURLWithPath: item.filePath))
+            }
+            return
+        }
         if let selectedItemID,
            let selected = displayItems.first(where: { $0.id == selectedItemID }) {
             openFile(selected)
@@ -761,6 +937,13 @@ class SearchViewModel: ObservableObject {
     }
 
     func activateSelectedOrFirstResult() -> Bool {
+        guard !isSearching, !awaitingSubmission else { return false }
+        if isContentSearch {
+            guard let first = contentResults.first else { return false }
+            if selectedContentItem != nil { openSelectedOrFirst() }
+            else { selectContent(first) }
+            return true
+        }
         guard let first = displayItems.first else { return false }
         if let selectedItemID,
            let selected = displayItems.first(where: { $0.id == selectedItemID }) {
@@ -772,48 +955,51 @@ class SearchViewModel: ObservableObject {
     }
 
     func requestRenameForSelected() {
-        guard let id = selectedItemID else { return }
+        guard let id = selectedItemID,
+              let item = displayItems.first(where: { $0.id == id }),
+              IndexedFileAccess.validate([item]) else { return }
         renameRequestedItemID = id
     }
 
     func deleteSelectedFile() {
+        if isContentSearch {
+            guard let item = selectedContentItem else { return }
+            let removed = FileActions.trash([URL(fileURLWithPath: item.filePath)])
+            if removed.contains(item.filePath) { removeContentItem(id: item.id) }
+            return
+        }
         let items = selectedItemsInDisplayOrder()
-        guard !items.isEmpty else { return }
-        var removed: [String] = []
-        for item in items {
-            let fullPath = item.fullPath
-            do {
-                try FileManager.default.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)
-                removed.append(item.id)
-            } catch {
-                NSSound.beep()
-            }
-        }
-        for id in removed {
-            removeItemFromResults(id: id)
-        }
+        guard !items.isEmpty, IndexedFileAccess.validate(items) else { return }
+        let removed = FileActions.trash(items.map { URL(fileURLWithPath: $0.fullPath) })
+        for item in items where removed.contains(item.fullPath) { removeItemFromResults(id: item.id) }
     }
 
     func deleteItem(_ item: FileItem) {
-        let fullPath = item.fullPath
-        do {
-            try FileManager.default.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)
+        guard IndexedFileAccess.validate([item]) else { return }
+        if FileActions.trash([URL(fileURLWithPath: item.fullPath)]).contains(item.fullPath) {
             removeItemFromResults(id: item.id)
-        } catch {
-            NSSound.beep()
         }
     }
 
     func removeContentItem(id: String) {
-        contentResults.removeAll { $0.id == id }
-        totalMatches = max(0, totalMatches - 1)
+        guard let removed = contentResults.first(where: { $0.id == id }) else { return }
+        // A file can have more than one snippet. Trashing it removes every hit.
+        sourceContentResults.removeAll { $0.filePath == removed.filePath }
+        applyContentFilter()
+        clearSelection()
     }
 
     func removeItemFromResults(id: String) {
+        let visibleCount = displayItems.count
         displayItems.removeAll { $0.id == id }
         cachedItems.removeAll { $0.id == id }
         sourceItems.removeAll { $0.id == id }
-        totalMatches = max(0, totalMatches - 1)
+        pageCursor.reset(total: cachedItems.count, visible: displayItems.count)
+        // Refill the visible prefix. Otherwise deleting the whole page would
+        // show the empty-state branch and hide the remaining pages forever.
+        let refill = pageCursor.next(total: cachedItems.count, pageSize: visibleCount - displayItems.count)
+        displayItems.append(contentsOf: cachedItems[refill])
+        resultCount = cachedItems.count
         if selectedItemID == id {
             selectedItemID = nil
         }
@@ -828,11 +1014,12 @@ class SearchViewModel: ObservableObject {
         let updateIn = { (items: inout [FileItem]) in
             if let idx = items.firstIndex(where: { $0.id == oldID }) {
                 let old = items[idx]
-                let computedID = (old.path as NSString).appendingPathComponent(newName)
+                let computedID = old.databaseID + ":" + (old.path as NSString).appendingPathComponent(newName)
                 newID = computedID
                 items[idx] = FileItem(id: computedID, index: old.index, name: newName,
                                       path: old.path, type: old.type,
-                                      size: old.size, modTime: old.modTime)
+                                      size: old.size, modTime: old.modTime,
+                                      databaseID: old.databaseID, databaseName: old.databaseName, online: old.online)
             }
         }
         updateIn(&displayItems)
@@ -850,19 +1037,30 @@ class SearchViewModel: ObservableObject {
     }
 
     func copySelectedFile() {
+        if isContentSearch {
+            guard let item = selectedContentItem else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([NSURL(fileURLWithPath: item.filePath)])
+            return
+        }
         let items = selectedItemsInDisplayOrder()
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, IndexedFileAccess.validate(items) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects(items.map { NSURL(fileURLWithPath: $0.fullPath) })
     }
 
     func selectedFileURLs() -> [URL] {
-        selectedItemsInDisplayOrder().map { URL(fileURLWithPath: $0.fullPath) }
+        if isContentSearch {
+            return selectedContentItem.map { [URL(fileURLWithPath: $0.filePath)] } ?? []
+        }
+        let items = selectedItemsInDisplayOrder()
+        guard IndexedFileAccess.validate(items, showAlert: false) else { return [] }
+        return items.map { URL(fileURLWithPath: $0.fullPath) }
     }
 
     private func applySortedResults(pageSize: Int) {
         cachedItems = sorted(filteredByFindbar(filteredByPath(sourceItems)))
-        loadedCount = min(pageSize, cachedItems.count)
+        pageCursor.reset(total: cachedItems.count, visible: pageSize)
         displayItems = Array(cachedItems.prefix(loadedCount))
         selectedItemIDs = selectedItemIDs.intersection(Set(displayItems.map(\.id)))
         if let selectedItemID, !selectedItemIDs.contains(selectedItemID) {
@@ -913,15 +1111,8 @@ class SearchViewModel: ObservableObject {
     private static let fileTypeApplication: UInt8 = 5
 
     private func openFile(_ item: FileItem) {
-        let fullPath = item.fullPath
-        if item.type == Self.fileTypeApplication {
-            let url = URL(fileURLWithPath: fullPath)
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                if error != nil { NSSound.beep() }
-            }
-        } else if !NSWorkspace.shared.open(URL(fileURLWithPath: fullPath)) {
-            NSSound.beep()
-        }
+        guard IndexedFileAccess.validate([item]) else { return }
+        FileActions.open(URL(fileURLWithPath: item.fullPath), application: item.type == Self.fileTypeApplication)
     }
 
     func onWindowFocusChanged(_ focused: Bool) {
@@ -936,23 +1127,24 @@ class SearchViewModel: ObservableObject {
     }
 
     func refreshForServiceUpdate() {
-        guard service.scanComplete else { return }
-        if !searchText.isEmpty && !isContentSearch {
-            searchTask?.cancel()
-            recentTask?.cancel()
-            searchGeneration &+= 1
-            bridge.cancelSession(sessionId)
+        guard service.scanComplete, !awaitingSubmission else { return }
+        if !selectedDatabaseID.isEmpty,
+           !service.indexDatabases.contains(where: { $0.identifier == selectedDatabaseID }) {
+            selectedDatabaseID = ""
+            onDatabaseSelectionChanged()
+            return
+        }
+        if !SearchInput.normalized(searchText).isEmpty && !isContentSearch {
+            cancelPendingSearch()
             updateHighlightHints()
             performSearch(searchText)
         } else if isContentSearch && !contentKeyword.isEmpty {
-            searchTask?.cancel()
-            recentTask?.cancel()
-            searchGeneration &+= 1
+            cancelPendingSearch()
             updateHighlightHints()
             performContentSearch(contentKeyword)
         } else if showingRecent && settings.snapshot.startupDisplayMode == .recent {
             loadRecentFiles()
-        } else if searchText.isEmpty && displayItems.isEmpty && settings.snapshot.startupDisplayMode == .recent {
+        } else if SearchInput.normalized(searchText).isEmpty && displayItems.isEmpty && settings.snapshot.startupDisplayMode == .recent {
             loadRecentFiles()
         }
     }
@@ -965,10 +1157,37 @@ class SearchViewModel: ObservableObject {
         }
     }
 
+    var contentSearchAvailableForSelection: Bool {
+        selectedDatabaseID.isEmpty || selectedDatabaseID == "local"
+    }
+
+    func onDatabaseSelectionChanged() {
+        cancelPendingSearch()
+        clearSelection()
+        renameRequestedItemID = nil
+        sourceItems = []
+        cachedItems = []
+        displayItems = []
+        contentResults = []
+        sourceContentResults = []
+        pageCursor.reset(total: 0)
+        isLoadingMore = false
+        resultCount = 0
+        resultLimitReached = false
+        queryTimeMs = 0
+        guard service.scanComplete, !awaitingSubmission else { return }
+        if isContentSearch {
+            performContentSearch(contentKeyword)
+        } else {
+            allowQuickFilterAutoResetForCurrentSearch = false
+            rerunCurrentSearch()
+        }
+    }
+
     func onPathFilterChanged() {
         guard service.scanComplete else { return }
         applySortedResults(pageSize: max(loadedCount, Self.pageSize))
-        totalMatches = cachedItems.count
+        resultCount = cachedItems.count
     }
 
     var hasMoreResults: Bool {
@@ -1030,11 +1249,11 @@ class SearchViewModel: ObservableObject {
 
     private func scheduleHistoryRecord() {
         settledTask?.cancel()
-        let text = searchText
-        guard text.count >= 2, !text.lowercased().hasPrefix("infile:") else { return }
+        let text = SearchInput.normalized(searchText)
+        guard text.count >= 2, SearchInput.contentKeyword(text) == nil else { return }
         settledTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000) // 2 seconds
-            guard !Task.isCancelled, let self, self.searchText == text else { return }
+            guard !Task.isCancelled, let self, SearchInput.normalized(self.searchText) == text else { return }
             self.historyStore.recordQuery(text)
         }
     }
@@ -1045,16 +1264,15 @@ class SearchViewModel: ObservableObject {
         ghostSuggestion = nil
         historyStore.recordQuery(suggestion)
         if !settings.snapshot.searchAsYouType {
-            onSearchTextChanged()
             if !suggestion.isEmpty {
-                performSearch(suggestion)
+                submitSearch()
             }
         }
     }
 
     func submitSearch() {
-        guard !searchText.isEmpty else { return }
-        if settings.snapshot.searchAsYouType {
+        guard !SearchInput.normalized(searchText).isEmpty else { return }
+        if settings.snapshot.searchAsYouType && !isSearching {
             if settings.snapshot.enterKeyAction == .rename && selectedItemID != nil {
                 requestRenameForSelected()
                 return
@@ -1063,14 +1281,10 @@ class SearchViewModel: ObservableObject {
                 return
             }
         }
-        searchTask?.cancel()
-        recentTask?.cancel()
-        searchGeneration &+= 1
+        cancelPendingSearch()
         allowQuickFilterAutoResetForCurrentSearch = true
         showingRecent = false
-        let lowerText = searchText.lowercased()
-        if lowerText.hasPrefix("infile:"), settings.snapshot.contentIndexingEnabled {
-            let keyword = String(searchText.dropFirst(7))
+        if let keyword = SearchInput.contentKeyword(searchText) {
             contentKeyword = keyword
             isContentSearch = true
             performContentSearch(keyword)
@@ -1085,7 +1299,7 @@ class SearchViewModel: ObservableObject {
         var query = searchOptions.buildQuery(keyword)
         if let token = quickFilter.queryToken {
             query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            query = query.isEmpty ? token : "\(query) \(token)"
+            query = SearchInput.applyingFilter(token, to: query)
         }
         return query
     }
@@ -1159,10 +1373,20 @@ class SearchViewModel: ObservableObject {
         return items.filter { $0.name.localizedCaseInsensitiveContains(needle) }
     }
 
+    private func applyContentFilter() {
+        let needle = SearchInput.normalized(findbarFilter)
+        contentResults = needle.isEmpty ? sourceContentResults : sourceContentResults.filter {
+            $0.fileName.localizedCaseInsensitiveContains(needle) || $0.snippet.localizedCaseInsensitiveContains(needle)
+        }
+        resultCount = contentResults.count
+        if let selectedItemID, !contentResults.contains(where: { $0.id == selectedItemID }) { clearSelection() }
+    }
+
     func onFindbarFilterChanged() {
         guard service.scanComplete else { return }
+        if isContentSearch { applyContentFilter(); return }
         applySortedResults(pageSize: max(loadedCount, Self.pageSize))
-        totalMatches = cachedItems.count
+        resultCount = cachedItems.count
     }
 
     func toggleFindbar() {
@@ -1198,23 +1422,25 @@ class SearchViewModel: ObservableObject {
         }
     }
 
+    func onRecentDisplaySettingsChanged() {
+        guard SearchInput.normalized(searchText).isEmpty, service.scanComplete else { return }
+        rerunCurrentSearch()
+    }
+
     private func rerunCurrentSearch() {
-        searchTask?.cancel()
-        recentTask?.cancel()
-        searchGeneration &+= 1
-        bridge.cancelSession(sessionId)
+        guard !awaitingSubmission else { return }
+        cancelPendingSearch()
         updateHighlightHints()
-        if searchText.isEmpty {
+        if SearchInput.normalized(searchText).isEmpty {
             if settings.snapshot.startupDisplayMode == .recent {
                 loadRecentFiles()
             } else {
-                cachedResults = []
                 sourceItems = []
                 cachedItems = []
-                loadedCount = 0
+                pageCursor.reset(total: 0)
                 displayItems = []
                 showingRecent = false
-                totalMatches = 0
+                resultCount = 0
                 resultLimitReached = false
                 queryTimeMs = 0
                 clearSelection()

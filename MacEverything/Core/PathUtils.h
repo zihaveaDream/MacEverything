@@ -15,6 +15,13 @@ inline std::string getDefaultCachePath() {
     return std::string(home) + "/Library/Caches/com.maceverything.app";
 }
 
+/// Persistent databases must not live in the OS-purgeable cache directory.
+inline std::string getDefaultDataPath() {
+    const char* home = std::getenv("HOME");
+    if (!home) home = "/tmp";
+    return std::string(home) + "/Library/Application Support/com.maceverything.app";
+}
+
 /// Get "~/Library/Logs/MacEverything" expanded.
 inline std::string getDefaultLogPath() {
     const char* home = std::getenv("HOME");

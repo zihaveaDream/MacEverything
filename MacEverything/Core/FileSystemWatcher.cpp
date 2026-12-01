@@ -61,6 +61,9 @@ void FileSystemWatcher::setEarlyAbortSemaphore(void* sem) {
 
 void FileSystemWatcher::startInternal(const std::vector<std::string>& rootPaths,
                                        FSEventStreamEventId sinceEventId) {
+    const auto initialCursor = sinceEventId == kFSEventStreamEventIdSinceNow
+        ? getCurrentSystemEventId() : sinceEventId;
+    lastReceivedEventId_.store(initialCursor, std::memory_order_release);
     journalTruncated_.store(false, std::memory_order_relaxed);
     totalEventsReceived_.store(0, std::memory_order_relaxed);
 
@@ -116,7 +119,11 @@ void FileSystemWatcher::startInternal(const std::vector<std::string>& rootPaths,
     queueKey_ = this;
     dispatch_queue_set_specific(queue_, queueKey_, queueKey_, nullptr);
     FSEventStreamSetDispatchQueue(stream_, queue_);
-    FSEventStreamStart(stream_);
+    if (!FSEventStreamStart(stream_)) {
+        stop();
+        LOG_ERROR("FSWatcher", "[" << label_ << "] Failed to start stream");
+        return;
+    }
     LOG_INFO("FSWatcher", "[" << label_ << "] Started watching "
              << rootPaths.size() << " root(s)");
 }
@@ -162,9 +169,9 @@ void FileSystemWatcher::fseventsCallback(
 {
     auto* watcher = static_cast<FileSystemWatcher*>(clientCallBackInfo);
 
-    // Track the latest event ID for persistence
+    // Receipt is not an acknowledgement: asynchronous rescans may still be pending.
     if (numEvents > 0) {
-        watcher->lastEventId_.store(eventIds[numEvents - 1], std::memory_order_relaxed);
+        watcher->lastReceivedEventId_.store(eventIds[numEvents - 1], std::memory_order_release);
     }
 
     // Accumulate total raw events received (for replay diagnostics)
@@ -178,12 +185,6 @@ void FileSystemWatcher::fseventsCallback(
 
     for (size_t i = 0; i < numEvents; i++) {
         FSEventStreamEventFlags flags = eventFlags[i];
-
-        // Skip root-changed meta events
-        if (flags & kFSEventStreamEventFlagRootChanged) continue;
-
-        // H-7: Skip unmount events (e.g. external disk ejected)
-        if (flags & kFSEventStreamEventFlagUnmount) continue;
 
         // Detect history-done — replay is complete
         if (flags & kFSEventStreamEventFlagHistoryDone) {
@@ -223,32 +224,23 @@ void FileSystemWatcher::fseventsCallback(
         }
         if (excluded) continue;
 
-        // Detect journal truncation — need full rescan.
-        // Skip MustScanSubDirs events whose path is an ancestor of an excluded
-        // directory: these are typically triggered by the app's own cache writes
-        // (e.g., path="/Users/.../Library/Caches/" is ancestor of the excluded
-        // ".../Library/Caches/com.maceverything.app").
-        if (flags & kFSEventStreamEventFlagMustScanSubDirs) {
-            bool isExcludedAncestor = false;
-            for (const auto& ep : exclusions) {
-                if (ep.size() > pathStr.size() &&
-                    ep.compare(0, pathStr.size(), pathStr) == 0) {
-                    isExcludedAncestor = true;
-                    break;
-                }
-            }
-            if (isExcludedAncestor) continue;
-
+        // An excluded descendant never makes its ancestor's lost history safe.
+        // MustScanSubDirs, dropped events and wrapped IDs all require reconciliation.
+        if (flags & (kFSEventStreamEventFlagMustScanSubDirs |
+                     kFSEventStreamEventFlagUserDropped |
+                     kFSEventStreamEventFlagKernelDropped |
+                     kFSEventStreamEventFlagEventIdsWrapped)) {
             watcher->journalTruncated_.store(true, std::memory_order_relaxed);
-            // Signal early abort so replay waiter doesn't block for the full timeout
             if (watcher->earlyAbortSem_) {
                 dispatch_semaphore_signal(static_cast<dispatch_semaphore_t>(watcher->earlyAbortSem_));
             }
         }
 
-        events.push_back({std::move(pathStr), flags});
+        events.push_back({std::move(pathStr), flags, eventIds[i]});
     }
 
+    // Carry the full batch watermark even if every ordinary event was excluded.
+    if (numEvents > 0) events.push_back({"", 0, eventIds[numEvents - 1]});
     if (!events.empty() && watcher->callback_) {
         LOG_DEBUG("FSWatcher", "Received " << events.size() << " events (from " << numEvents << " raw)");
         watcher->callback_(std::move(events));

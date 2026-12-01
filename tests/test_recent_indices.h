@@ -71,6 +71,23 @@ static void runRecentIndicesTests() {
         }
         big.loadRecords(std::move(bigRecords));
 
+        for (uint32_t limit : {100u, 200u, 201u, 500u, 1000u, 10000u}) {
+            const auto rows = big.recentIndices(limit);
+            bool correct = rows.size() == limit;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                correct = correct && big.getRecord(rows[i]).modTime == 99999 - static_cast<time_t>(i);
+            }
+            check(correct, "recentIndices: configured limit returns newest records across cache boundary");
+        }
+        check(big.recentIndices(0).empty(), "recentIndices: zero limit is empty");
+        big.removeByPath("/data/files/perf_99999.txt");
+        auto afterDelete = big.recentIndices(500);
+        check(afterDelete.size() == 500 && big.getRecord(afterDelete.front()).modTime == 99998,
+              "recentIndices: expanded list excludes deleted records and fills requested limit");
+        auto allLive = big.recentIndices(100001);
+        check(allLive.size() == 99999 && big.getRecord(allLive.back()).modTime == 0,
+              "recentIndices: oversized limit returns all live records");
+
         auto t0 = std::chrono::high_resolution_clock::now();
         for (int rep = 0; rep < 100; rep++) {
             auto result = big.recentIndices(100);

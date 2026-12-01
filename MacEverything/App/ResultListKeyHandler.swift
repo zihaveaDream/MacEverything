@@ -6,6 +6,7 @@ import Quartz
 struct ResultListKeyHandler: NSViewRepresentable {
     @ObservedObject var viewModel: SearchViewModel
     @Binding var wantsFocus: Bool
+    var acceptsFocus = true
     var onReturnFocusToSearch: (() -> Void)?
     var onEscape: (() -> Void)?
     var onForwardCharacter: ((String) -> Void)?
@@ -24,7 +25,7 @@ struct ResultListKeyHandler: NSViewRepresentable {
     func updateNSView(_ nsView: ResultListKeyView, context: Context) {
         context.coordinator.parent = self
 
-        if wantsFocus, nsView.window != nil {
+        if acceptsFocus, wantsFocus, nsView.window != nil {
             if nsView.window?.firstResponder !== nsView {
                 nsView.window?.makeFirstResponder(nsView)
             }
@@ -131,8 +132,15 @@ class ResultListKeyView: NSView {
             coordinator.toggleQuickLook()
         case 36, 76: // Return / Enter - open file
             coordinator.parent.viewModel.openSelectedOrFirst()
-        case 53: // Escape
-            coordinator.parent.onEscape?()
+        case 53: // Escape closes Quick Look before changing the search.
+            if coordinator.isQLVisible { coordinator.closeQuickLook() }
+            else { coordinator.parent.onEscape?() }
+        case 120: // F2
+            coordinator.parent.viewModel.requestRenameForSelected()
+        case 51 where event.modifierFlags.contains(.command), 117 where event.modifierFlags.contains(.command):
+            coordinator.parent.viewModel.deleteSelectedFile()
+        case 8 where event.modifierFlags.contains(.command):
+            coordinator.parent.viewModel.copySelectedFile()
         default:
             if let chars = event.characters, !chars.isEmpty,
                !event.modifierFlags.contains(.command),

@@ -16,13 +16,22 @@ final class FileIconCache {
     }
 
     func icon(for item: FileItem) -> NSImage {
+        if !item.online {
+            let offlineKey = "offline:\(item.type):\(item.fileExtension)" as NSString
+            if let cached = cache.object(forKey: offlineKey) { return cached }
+            let contentType: UTType = item.type == 2 ? .folder :
+                (UTType(filenameExtension: item.fileExtension) ?? .item)
+            let icon = NSWorkspace.shared.icon(for: contentType)
+            cache.setObject(icon, forKey: offlineKey)
+            return icon
+        }
         // Detect app bundles by name suffix (handles both type=5 and legacy type=2)
         let isApp = item.name.hasSuffix(".app")
 
         let key: String
         if isApp {
             // App bundles — unique icon per app
-            key = "app:" + item.path + "/" + item.name
+            key = "app:" + item.databaseID + ":" + item.fullPath
         } else if item.type == 1 {
             // Regular file — same icon per extension
             let ext = (item.name as NSString).pathExtension.lowercased()
@@ -37,8 +46,9 @@ final class FileIconCache {
             return cached
         }
 
-        let fullPath = item.path + "/" + item.name
-        let nsImage = NSWorkspace.shared.icon(forFile: fullPath).copy() as! NSImage
+        let contentType: UTType = item.type == 2 ? .folder : (UTType(filenameExtension: item.fileExtension) ?? .item)
+        let source = isApp ? NSWorkspace.shared.icon(forFile: item.fullPath) : NSWorkspace.shared.icon(for: contentType)
+        let nsImage = (source.copy() as? NSImage) ?? source
         nsImage.size = NSSize(width: 24, height: 24)
         cache.setObject(nsImage, forKey: nsKey)
         return nsImage
@@ -50,7 +60,8 @@ final class FileIconCache {
         if let cached = cache.object(forKey: key) {
             return cached
         }
-        let nsImage = NSWorkspace.shared.icon(forFile: path).copy() as! NSImage
+        let source = NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .item)
+        let nsImage = (source.copy() as? NSImage) ?? source
         nsImage.size = NSSize(width: 24, height: 24)
         cache.setObject(nsImage, forKey: key)
         return nsImage
@@ -123,21 +134,27 @@ struct ResultRow: View {
         }
         .contextMenu {
             let actionItems = contextActionItems
+            if !item.online {
+                Text(L10n.tr("%@ · Offline", item.databaseName))
+                Divider()
+            }
             Button(L10n.tr("Open")) { openFile(item) }
             Button(L10n.tr("Reveal in Finder")) { revealInFinder(item) }
             Button(L10n.tr("Open in Finder")) { openInFinder(item) }
             Button(L10n.tr("Quick Look")) { quickLook(actionItems) }
             Button(L10n.tr("Rename")) { startRename() }
-                .disabled(actionItems.count != 1)
+                .disabled(actionItems.count != 1 || !item.online)
             Divider()
             Button(L10n.tr("Copy File")) { copyFiles(actionItems) }
             Button(L10n.tr("Copy Filename")) { copyFilenames(actionItems) }
             Button(L10n.tr("Copy Path")) { copyPaths(actionItems) }
             Divider()
             Button(L10n.tr("Move to Trash")) { trashFiles(actionItems) }
+                .disabled(actionItems.contains(where: { !$0.online }))
             Button(L10n.tr("Open in Terminal")) { openInTerminal(item) }
         }
         .onDrag {
+            guard IndexedFileAccess.validate([item], showAlert: false) else { return NSItemProvider() }
             let fullPath = item.path + "/" + item.name
             return NSItemProvider(object: NSURL(fileURLWithPath: fullPath))
         }
@@ -165,7 +182,7 @@ struct ResultRow: View {
             } else if NSEvent.modifierFlags.contains(.shift) {
                 onSelect(true, false)
             } else {
-                if isSelected, let last = lastSelectTime, now.timeIntervalSince(last) > 0.5 {
+                if item.online, isSelected, let last = lastSelectTime, now.timeIntervalSince(last) > 0.5 {
                     startRename()
                 } else {
                     cancelRename()
@@ -209,12 +226,20 @@ struct ResultRow: View {
                 } else {
                     highlighted.nameText.lineLimit(1)
                         .help(item.name)
+                    if !item.online {
+                        Label(L10n.tr("Offline"), systemImage: "externaldrive.badge.xmark")
+                            .font(.system(size: 10 * zoom))
+                            .foregroundStyle(.secondary)
+                            .labelStyle(.titleAndIcon)
+                            .fixedSize()
+                            .help(L10n.tr("%@ · Offline", item.databaseName))
+                    }
                 }
             }
         case .path:
             highlighted.pathText
                 .lineLimit(1)
-                .help(item.path)
+                .help(item.databaseName + "\n" + item.path)
         case .ext:
             Text(item.fileExtension)
                 .font(secondaryFont)
@@ -222,7 +247,7 @@ struct ResultRow: View {
                 .lineLimit(1)
                 .help(item.fileExtension)
         case .size:
-            Text(item.type == 1 && item.size > 0 ? formatSize(item.size) : "")
+            Text(item.type == 1 ? formatSize(item.size) : "")
                 .font(secondaryFont)
                 .foregroundColor(.secondary)
                 .lineLimit(1)
@@ -278,7 +303,7 @@ struct ResultRow: View {
 
     // Re-run the lazy load when the item changes or when a date column is toggled on.
     private var lazyDateTaskID: String {
-        "\(item.id)|\(settings.showAccessDate ? 1 : 0)\(settings.showCreationDate ? 1 : 0)"
+        "\(item.id)|\(item.online)|\(settings.showAccessDate ? 1 : 0)\(settings.showCreationDate ? 1 : 0)"
     }
 
     /// Lazily read access/creation times for the current (visible) row only.
@@ -287,6 +312,11 @@ struct ResultRow: View {
         let needAccess = settings.showAccessDate && accessDateText == nil
         let needCreation = settings.showCreationDate && creationDateText == nil
         guard needAccess || needCreation else { return }
+        guard IndexedFileAccess.validate([item], showAlert: false) else {
+            accessDateText = nil
+            creationDateText = nil
+            return
+        }
 
         let url = URL(fileURLWithPath: item.fullPath)
         let values = try? url.resourceValues(forKeys: [.contentAccessDateKey, .creationDateKey])
@@ -318,23 +348,18 @@ struct ResultRow: View {
     }
 
     private func openFile(_ item: FileItem) {
-        let fullPath = item.path + "/" + item.name
-        if item.type == 5 {
-            let url = URL(fileURLWithPath: fullPath)
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
-        } else {
-            if !NSWorkspace.shared.open(URL(fileURLWithPath: fullPath)) {
-                NSSound.beep()
-            }
-        }
+        guard IndexedFileAccess.validate([item]) else { return }
+        FileActions.open(URL(fileURLWithPath: item.fullPath), application: item.type == 5)
     }
 
     private func revealInFinder(_ item: FileItem) {
+        guard IndexedFileAccess.validate([item]) else { return }
         NSWorkspace.shared.selectFile(item.fullPath, inFileViewerRootedAtPath: "")
     }
 
     private func openInFinder(_ item: FileItem) {
-        NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
+        guard IndexedFileAccess.validate([item]) else { return }
+        FileActions.open(URL(fileURLWithPath: item.path))
     }
 
     private var isActivelyRenaming: Bool {
@@ -342,6 +367,10 @@ struct ResultRow: View {
     }
 
     private func startRename() {
+        guard IndexedFileAccess.validate([item]) else {
+            cancelRename()
+            return
+        }
         editingName = item.name
         localRenaming = true
     }
@@ -354,6 +383,7 @@ struct ResultRow: View {
     private func commitRename() {
         localRenaming = false
         onRenameComplete?()
+        guard IndexedFileAccess.validate([item]) else { return }
         let newName = editingName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty, newName != item.name else { return }
         if newName.contains("/") || newName.contains("\0") {
@@ -381,7 +411,7 @@ struct ResultRow: View {
     }
 
     private func copyFiles(_ items: [FileItem]) {
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, IndexedFileAccess.validate(items) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects(items.map { NSURL(fileURLWithPath: $0.fullPath) })
     }
@@ -404,30 +434,18 @@ struct ResultRow: View {
     }
 
     private func trashFiles(_ items: [FileItem]) {
-        guard !items.isEmpty else { return }
-        var removed: [String] = []
-        for item in items {
-            do {
-                try FileManager.default.trashItem(at: URL(fileURLWithPath: item.fullPath), resultingItemURL: nil)
-                removed.append(item.id)
-            } catch {
-                NSSound.beep()
-            }
-        }
-        if !removed.isEmpty {
-            onDeleteItems?(removed)
-        }
+        guard !items.isEmpty, IndexedFileAccess.validate(items) else { return }
+        let removed = FileActions.trash(items.map { URL(fileURLWithPath: $0.fullPath) })
+        onDeleteItems?(items.filter { removed.contains($0.fullPath) }.map(\.id))
     }
 
     private func openInTerminal(_ item: FileItem) {
-        let dirPath = item.path
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", "Terminal", dirPath]
-        try? process.run()
+        guard IndexedFileAccess.validate([item]) else { return }
+        FileActions.openTerminal(at: item.path)
     }
 
     private func quickLook(_ items: [FileItem]) {
+        guard IndexedFileAccess.validate(items) else { return }
         QuickLookPreviewController.shared.open(urls: items.map { URL(fileURLWithPath: $0.fullPath) })
     }
 }

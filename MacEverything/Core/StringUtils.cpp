@@ -34,12 +34,16 @@ std::string toLower(const std::string& s) {
     }
     CFMutableStringRef mutable_ = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, cfStr);
     CFRelease(cfStr);
+    if (!mutable_) return s;
     CFStringLowercase(mutable_, CFLocaleGetSystem());
 
     CFIndex len = CFStringGetLength(mutable_);
     CFIndex maxBuf = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
     std::string result(static_cast<size_t>(maxBuf), '\0');
-    CFStringGetCString(mutable_, result.data(), maxBuf, kCFStringEncodingUTF8);
+    if (!CFStringGetCString(mutable_, result.data(), maxBuf, kCFStringEncodingUTF8)) {
+        CFRelease(mutable_);
+        return s;
+    }
     CFRelease(mutable_);
     result.resize(std::strlen(result.c_str()));
     return result;
@@ -91,6 +95,16 @@ static bool isCJKIdeograph(UniChar ch) {
 }
 
 static bool appendMandarinInitial(UniChar ch, std::string& out) {
+    // Filenames reuse a small set of ideographs. Transform each successful
+    // BMP character once per worker instead of repeatedly invoking ICU during
+    // index loading. The 64 KiB thread-local table avoids cross-worker locks;
+    // leave failures uncached so transient conversion errors can be retried.
+    static thread_local char initials[0x10000] = {};
+    if (const char initial = initials[ch]) {
+        out.push_back(initial);
+        return true;
+    }
+
     UniChar chars[1] = {ch};
     CFStringRef single = CFStringCreateWithCharacters(kCFAllocatorDefault, chars, 1);
     if (!single) return false;
@@ -117,7 +131,9 @@ static bool appendMandarinInitial(UniChar ch, std::string& out) {
 
     for (unsigned char c : latin) {
         if (std::isalpha(c)) {
-            out.push_back(static_cast<char>(std::tolower(c)));
+            const char initial = static_cast<char>(std::tolower(c));
+            initials[ch] = initial;
+            out.push_back(initial);
             return true;
         }
     }
