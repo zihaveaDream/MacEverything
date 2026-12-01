@@ -181,25 +181,25 @@ This is a Core working-tree comparison with warm file caches. It excludes window
 
 ## Development and validation
 
-**Requirements:** macOS 14+, full Xcode 15+, RE2, and Abseil. The release script prefers matching dependencies under `third_party/re2`, otherwise preparing them from Homebrew.
+Builds require macOS 14+, full Xcode 15+, RE2, and Abseil. The release script checks the architecture and minimum macOS version of the app, MCP executable, and bundled libraries. Set `RE2_DEPENDENCY_ROOT` to use an existing compatible prefix. The script can also build pinned dependencies from source with CMake.
 
 ```bash
 git clone https://github.com/zihaveaDream/MacEverything.git
 cd MacEverything
-brew install re2 abseil
+brew install cmake
 
-# Local xcodebuild, dependency/architecture checks, scripts/create-dmg.sh
+# Build one architecture, or pass both arm64 and x86_64
 scripts/build-release-dmgs.sh arm64
 # On Intel: scripts/build-release-dmgs.sh x86_64
 ```
 
-Packages are saved in `artifacts/`. The release script embeds RE2 and its dependencies for the selected architecture; downloaded packages do not require Homebrew. Manual build and packaging:
+Packages are saved in `artifacts/` and include the libraries the app needs. Pushing a version tag starts GitHub Actions. Both architectures are tested and built before the two DMGs are attached to the same Release. The workflow uses release notes matching the tag when available. [v1.5.52 release notes (Chinese)](docs/releases/v1.5.52.md)
+
+For local development, prepare the native Homebrew dependencies before running the `make` commands below.
 
 ```bash
-xcodebuild -project MacEverything.xcodeproj -scheme MacEverything \
-  -configuration Release build SYMROOT=build
-mkdir -p artifacts
-scripts/create-dmg.sh build/Release/MacEverything.app artifacts/MacEverything-local.dmg
+brew install re2 abseil
+scripts/prepare-re2-deps.sh third_party/re2
 ```
 
 The headless daemon can serve searches and the HTTP API independently. Use `--root` to choose the scan directory (default `/`), `--port` for the listening port, and `--cache-dir` and `--log-dir` for storage. This example uses a different port from the desktop app's default.

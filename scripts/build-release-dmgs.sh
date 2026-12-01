@@ -3,6 +3,7 @@ set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 artifact_dir="${ARTIFACT_DIR:-$root_dir/artifacts}"
+build_root="${RELEASE_BUILD_ROOT:-$root_dir/build}"
 configuration="${CONFIGURATION:-Release}"
 scheme="${SCHEME:-MacEverything}"
 volume_name="${VOLUME_NAME:-MacEverything}"
@@ -13,7 +14,9 @@ else
   archs=(arm64 x86_64)
 fi
 
-mkdir -p "$artifact_dir"
+mkdir -p "$artifact_dir" "$build_root"
+artifact_dir="$(cd "$artifact_dir" && pwd)"
+build_root="$(cd "$build_root" && pwd)"
 
 brew_prefix_for_arch() {
   case "$1" in
@@ -23,106 +26,55 @@ brew_prefix_for_arch() {
   esac
 }
 
-assert_dylib_arch() {
-  local arch="$1"
-  local path="$2"
-  if ! lipo -info "$path" | grep -Eq "(Non-fat file: .* is architecture: $arch|Architectures in the fat file: .*:.*\b$arch\b)"; then
-    echo "error: $path does not contain required architecture $arch" >&2
-    lipo -info "$path" >&2 || true
-    exit 65
-  fi
+verify_prefix() {
+  python3 "$root_dir/scripts/verify-release-binaries.py" "$1" --deps "$2"
 }
 
 prepare_re2_for_arch() {
-  local arch="$1"
-  local prefix
-  prefix="$(brew_prefix_for_arch "$arch")"
-  local dep_root="$root_dir/build/deps/re2-$arch"
-  local default_dep_root="$root_dir/third_party/re2"
+  local arch="$1" explicit candidate brew_prefix staged
+  brew_prefix="$(brew_prefix_for_arch "$arch")" || return 1
+  case "$arch" in
+    arm64) explicit="${ARM64_RE2_DEPENDENCY_ROOT:-${RE2_DEPENDENCY_ROOT:-}}" ;;
+    x86_64) explicit="${X86_64_RE2_DEPENDENCY_ROOT:-${RE2_DEPENDENCY_ROOT:-}}" ;;
+  esac
+  if [[ -n "$explicit" ]]; then
+    verify_prefix "$arch" "$explicit" || return 1
+    (cd "$explicit" && pwd)
+    return
+  fi
 
-  if [[ -d "$default_dep_root/include/re2" && -d "$default_dep_root/include/absl" ]] &&
-      find "$default_dep_root/lib" -maxdepth 1 -name 'libre2*.dylib' -print -quit | grep -q . &&
-      find "$default_dep_root/lib" -maxdepth 1 -name 'libabsl*.dylib' -print -quit | grep -q .; then
-    local default_matches=1
-    local dylib
-    while IFS= read -r dylib; do
-      if ! lipo -info "$dylib" | grep -Eq "(Non-fat file: .* is architecture: $arch|Architectures in the fat file: .*:.*\b$arch\b)"; then
-        default_matches=0
-        break
-      fi
-    done < <(find "$default_dep_root/lib" -maxdepth 1 -name '*.dylib' -print)
+  for candidate in "$root_dir/build/release-deps/$arch" "$root_dir/third_party/re2"; do
+    if [[ -f "$candidate/lib/libre2.dylib" ]] && verify_prefix "$arch" "$candidate"; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
 
-    if [[ $default_matches -eq 1 ]]; then
-      printf '%s' "$default_dep_root"
-      return 0
+  if [[ -d "$brew_prefix/opt/re2" && -d "$brew_prefix/opt/abseil" ]]; then
+    staged="$build_root/deps/re2-$arch"
+    if RE2_PREFIX="$brew_prefix/opt/re2" ABSEIL_PREFIX="$brew_prefix/opt/abseil" \
+        "$root_dir/scripts/prepare-re2-deps.sh" "$staged" >&2 && verify_prefix "$arch" "$staged"; then
+      (cd "$staged" && pwd)
+      return
     fi
   fi
 
-  if [[ ! -d "$prefix/opt/re2" || ! -d "$prefix/opt/abseil" ]]; then
-    cat >&2 <<EOF
-error: missing $arch Homebrew re2/abseil dependencies under $prefix.
-Install them first, for example:
-  $( [[ "$arch" == arm64 ]] && echo "arch -arm64" || echo "arch -x86_64" ) brew install re2 abseil
-
-Override the prefix with ARM64_BREW_PREFIX or X86_64_BREW_PREFIX if needed.
-EOF
-    exit 69
-  fi
-
-  RE2_PREFIX="$prefix/opt/re2" \
-    ABSEIL_PREFIX="$prefix/opt/abseil" \
-    "$root_dir/scripts/prepare-re2-deps.sh" "$dep_root" >&2
-
-  local dylib
-  while IFS= read -r dylib; do
-    assert_dylib_arch "$arch" "$dylib"
-  done < <(find "$dep_root/lib" -maxdepth 1 -name '*.dylib' -print)
-
-  printf '%s' "$dep_root"
-}
-
-verify_app_arch() {
-  local arch="$1"
-  local app_path="$2"
-  local main="$app_path/Contents/MacOS/MacEverything"
-  local mcp="$app_path/Contents/MacOS/MacEverythingMCP"
-
-  assert_dylib_arch "$arch" "$main"
-  assert_dylib_arch "$arch" "$mcp"
-
-  if otool -L "$main" | grep -E '/opt/homebrew|/usr/local'; then
-    echo "error: app binary still references Homebrew dylibs" >&2
-    exit 65
-  fi
-  if otool -L "$mcp" | grep -E '/opt/homebrew|/usr/local'; then
-    echo "error: MCP binary still references Homebrew dylibs" >&2
-    exit 65
-  fi
-
-  if ! find "$app_path/Contents/Frameworks" -name 'libre2*.dylib' -print -quit | grep -q .; then
-    echo "error: libre2 dylib was not embedded in the app bundle" >&2
-    exit 65
-  fi
-
-  local dylib
-  while IFS= read -r dylib; do
-    assert_dylib_arch "$arch" "$dylib"
-    if otool -L "$dylib" | grep -E '/opt/homebrew|/usr/local'; then
-      echo "error: $dylib still references Homebrew dylibs" >&2
-      exit 65
-    fi
-  done < <(find "$app_path/Contents/Frameworks" -name '*.dylib' -print)
+  "$root_dir/scripts/build-release-deps.sh" "$arch" >&2 || return 1
+  candidate="$root_dir/build/release-deps/$arch"
+  verify_prefix "$arch" "$candidate" || return 1
+  printf '%s\n' "$candidate"
 }
 
 build_arch() {
   local arch="$1"
   local dep_root="$2"
-  local symroot="$root_dir/build/$arch"
-  local derived_data="$root_dir/build/DerivedData-$arch"
+  local symroot="$build_root/$arch"
+  local derived_data="$build_root/DerivedData-$arch"
   local app_path="$symroot/$configuration/MacEverything.app"
   local dmg_path="$artifact_dir/MacEverything-$arch.dmg"
 
-  rm -rf "$symroot" "$derived_data"
+  # Start the package with a clean bundle so previous libraries cannot leak in.
+  rm -rf "$app_path"
 
   xcodebuild \
     -project "$root_dir/MacEverything.xcodeproj" \
@@ -131,6 +83,7 @@ build_arch() {
     -derivedDataPath "$derived_data" \
     SYMROOT="$symroot" \
     ARCHS="$arch" \
+    MACOSX_DEPLOYMENT_TARGET=14.0 \
     ONLY_ACTIVE_ARCH=NO \
     RE2_DEPENDENCY_ROOT="$dep_root" \
     CODE_SIGN_STYLE=Manual \
@@ -138,8 +91,10 @@ build_arch() {
     DEVELOPMENT_TEAM="" \
     build
 
-  verify_app_arch "$arch" "$app_path"
+  python3 "$root_dir/scripts/verify-release-binaries.py" "$arch" --app "$app_path"
+  codesign --verify --deep --strict "$app_path"
   "$root_dir/scripts/create-dmg.sh" "$app_path" "$dmg_path" "$volume_name"
+  hdiutil verify "$dmg_path"
   echo "Built $dmg_path"
 }
 

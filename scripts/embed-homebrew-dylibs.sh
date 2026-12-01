@@ -1,129 +1,77 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-  echo "usage: $0 /path/to/MacEverything.app [binary-name ...]" >&2
-  exit 64
-fi
-
-APP_PATH="$1"
+app="${1:?usage: embed-homebrew-dylibs.sh /path/to/app [binary-name ...]}"
 shift
+[[ $# -gt 0 ]] || set -- MacEverything
+macos="$app/Contents/MacOS"
+frameworks="$app/Contents/Frameworks"
+[[ -d "$macos" ]] || { echo "Missing app bundle: $app" >&2; exit 66; }
+mkdir -p "$frameworks"
 
-if [[ ! -d "$APP_PATH/Contents/MacOS" ]]; then
-  echo "error: app bundle not found: $APP_PATH" >&2
-  exit 66
+# Prefer the prefix used by the linker. A plain Xcode build can still use
+# Homebrew when it has no prepared third_party/re2 directory.
+libroot="${RE2_DEPENDENCY_ROOT:-${SRCROOT:-.}/third_party/re2}/lib"
+brew_fallback=false
+if [[ ! -f "$libroot/libre2.dylib" ]]; then
+  brew_fallback=true
 fi
 
-FRAMEWORKS_DIR="$APP_PATH/Contents/Frameworks"
-mkdir -p "$FRAMEWORKS_DIR"
+dependencies() {
+  otool -L "$1" | sed -E '1d; s/^[[:space:]]+//; s/[[:space:]]+\(compatibility version.*$//'
+}
 
-if (( $# > 0 )); then
-  BINARIES=("$@")
-else
-  BINARIES=("MacEverything")
-fi
-
-# Seed only with libre2; copy_dependency_closure() walks otool -L recursively to
-# embed exactly the Abseil dylibs libre2 actually references at runtime. Seeding
-# every libabsl*.dylib here would embed Homebrew's entire Abseil set (~95 libs,
-# including test-only ones like libabsl_scoped_mock_log), bloating the bundle.
-declare -a QUEUE=()
-for candidate in \
-  "${RE2_DEPENDENCY_ROOT:-}/lib/libre2"*.dylib \
-  "${SRCROOT:-}/third_party/re2/lib/libre2"*.dylib \
-  /opt/homebrew/opt/re2/lib/libre2*.dylib \
-  /usr/local/opt/re2/lib/libre2*.dylib; do
-  if [[ -f "$candidate" ]]; then
-    QUEUE+=("$candidate")
+dependency_source() {
+  local dep="$1" name="${1##*/}"
+  if [[ -f "$libroot/$name" ]]; then
+    printf '%s\n' "$libroot/$name"
+  elif $brew_fallback && [[ "$dep" == /* && -f "$dep" ]]; then
+    printf '%s\n' "$dep"
+  else
+    echo "Missing $name in $libroot (referenced as $dep)" >&2
+    return 1
   fi
+}
+
+# Discover the closure from what was actually linked, including Xcode's Debug
+# dylib. Resolve @rpath children in the same prefix as libre2.
+queue=()
+for name in "$@"; do
+  [[ -f "$macos/$name" ]] || { echo "Missing executable: $macos/$name" >&2; exit 66; }
+  queue+=("$macos/$name")
+done
+for dylib in "$macos"/*.dylib; do
+  [[ ! -f "$dylib" ]] || queue+=("$dylib")
 done
 
-if ((${#QUEUE[@]} == 0)); then
-  echo "error: libre2 dylib not found. Install it with: brew install re2" >&2
-  exit 69
-fi
-
-COPIED_NAMES=""
-
-is_embeddable_dependency() {
-  local dep="$1"
-  [[ "$dep" == "$FRAMEWORKS_DIR"/* ]] ||
-    [[ -n "${RE2_DEPENDENCY_ROOT:-}" && "$dep" == "$RE2_DEPENDENCY_ROOT/lib/"* ]] ||
-    [[ -n "${SRCROOT:-}" && "$dep" == "$SRCROOT/third_party/re2/lib/"* ]] ||
-    [[ "$dep" == /opt/homebrew/* || "$dep" == /usr/local/* ]]
-}
-
-has_copied_name() {
-  local name="$1"
-  [[ "$COPIED_NAMES" == *"
-$name
-"* ]]
-}
-
-copy_dependency_closure() {
-  while ((${#QUEUE[@]})); do
-    local dep="${QUEUE[0]}"
-    QUEUE=("${QUEUE[@]:1}")
-
-    [[ -f "$dep" ]] || continue
-    local name
-    name="$(basename "$dep")"
-    has_copied_name "$name" && continue
-    COPIED_NAMES="$COPIED_NAMES
-$name
-"
-
-    cp -fL "$dep" "$FRAMEWORKS_DIR/$name"
-    chmod u+w "$FRAMEWORKS_DIR/$name"
-
-    while IFS= read -r child; do
-      if is_embeddable_dependency "$child"; then
-        QUEUE+=("$child")
-      fi
-    done < <(otool -L "$dep" | awk 'NR > 1 { print $1 }')
-  done
-}
-
-rewrite_binary_references() {
-  local binary="$1"
-  local path="$APP_PATH/Contents/MacOS/$binary"
-  [[ -f "$path" ]] || return 0
-
+copied=$'\n'
+index=0
+while ((index < ${#queue[@]})); do
+  binary="${queue[$index]}"
+  index=$((index + 1))
+  deps="$(dependencies "$binary")"
   while IFS= read -r dep; do
-    if is_embeddable_dependency "$dep"; then
-      install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$path"
+    name="${dep##*/}"
+    case "$name" in libre2*.dylib|libabsl*.dylib) ;; *) continue ;; esac
+    if [[ "$copied" != *$'\n'"$name"$'\n'* ]]; then
+      source="$(dependency_source "$dep")"
+      cp -fL "$source" "$frameworks/$name"
+      chmod u+w "$frameworks/$name"
+      install_name_tool -id "@rpath/$name" "$frameworks/$name"
+      queue+=("$frameworks/$name")
+      copied+="$name"$'\n'
     fi
-  done < <(otool -L "$path" | awk 'NR > 1 { print $1 }')
-}
-
-rewrite_dylib_references() {
-  local dylib
-  for dylib in "$FRAMEWORKS_DIR"/*.dylib "$APP_PATH/Contents/MacOS"/*.dylib; do
-    [[ -f "$dylib" ]] || continue
-    if [[ "$dylib" == "$FRAMEWORKS_DIR/"* ]]; then
-      install_name_tool -id "@rpath/$(basename "$dylib")" "$dylib"
+    if [[ "$dep" != "@rpath/$name" ]]; then
+      install_name_tool -change "$dep" "@rpath/$name" "$binary"
     fi
-
-    while IFS= read -r dep; do
-      if is_embeddable_dependency "$dep"; then
-        install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$dylib"
-      fi
-    done < <(otool -L "$dylib" | awk 'NR > 1 { print $1 }')
-
-    codesign --force --sign - "$dylib" >/dev/null
-  done
-}
-
-copy_dependency_closure
-for binary in "${BINARIES[@]}"; do
-  rewrite_binary_references "$binary"
-done
-rewrite_dylib_references
-for binary in "${BINARIES[@]}"; do
-  path="$APP_PATH/Contents/MacOS/$binary"
-  [[ -f "$path" ]] || continue
-  codesign --force --sign - "$path" >/dev/null
+  done <<< "$deps"
 done
 
-echo "Embedded Homebrew dylibs in $FRAMEWORKS_DIR:"
-find "$FRAMEWORKS_DIR" -maxdepth 1 -name '*.dylib' -print | sort
+# Xcode can put the Debug implementation and preview shim beside the launcher.
+# Sign from the leaves inwards, then let Xcode sign the app with its entitlements.
+for dylib in "$frameworks"/*.dylib "$macos"/*.dylib; do
+  [[ ! -f "$dylib" ]] || codesign --force --sign - "$dylib" >/dev/null
+done
+for binary in "$@"; do
+  [[ "$binary" == "$1" ]] || codesign --force --sign - "$macos/$binary" >/dev/null
+done

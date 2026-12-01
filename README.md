@@ -181,25 +181,25 @@ curl 'http://localhost:19860/api/status'
 
 ## 开发与验证
 
-**要求：** macOS 14+、完整 Xcode 15+；构建需要 RE2 与 Abseil。已有匹配架构的 `third_party/re2` 时，发布脚本会优先使用，否则从 Homebrew 准备依赖。
+构建需要 macOS 14+、完整 Xcode 15+ 和 RE2/Abseil。发布脚本校验应用、MCP 和嵌入库的架构与最低 macOS 版本。已有兼容依赖时可通过 `RE2_DEPENDENCY_ROOT` 选择其目录，否则脚本可用 CMake 从固定版本的源码构建。
 
 ```bash
 git clone https://github.com/zihaveaDream/MacEverything.git
 cd MacEverything
-brew install re2 abseil
+brew install cmake
 
-# 本地 xcodebuild + 依赖嵌入/架构校验 + scripts/create-dmg.sh
+# 本地单架构打包，也可同时传入 arm64 x86_64
 scripts/build-release-dmgs.sh arm64
 # Intel Mac 使用：scripts/build-release-dmgs.sh x86_64
 ```
 
-生成的安装包位于 `artifacts/`。发布脚本为对应架构嵌入 RE2 及依赖，下载用户无需单独安装 Homebrew。手动构建和打包：
+安装包位于 `artifacts/`，应用内已包含运行所需的库。推送版本标签后，GitHub Actions 会分别测试和构建两个架构，再将两个 DMG 附到同一 Release。发布正文优先使用标签对应的说明文件，例如 [v1.5.52 发布说明](docs/releases/v1.5.52.md)。
+
+日常开发可用 Homebrew 准备当前架构的依赖，供下面的 `make` 命令使用。
 
 ```bash
-xcodebuild -project MacEverything.xcodeproj -scheme MacEverything \
-  -configuration Release build SYMROOT=build
-mkdir -p artifacts
-scripts/create-dmg.sh build/Release/MacEverything.app artifacts/MacEverything-local.dmg
+brew install re2 abseil
+scripts/prepare-re2-deps.sh third_party/re2
 ```
 
 无界面 CLI 守护进程可独立提供检索与 HTTP 服务。`--root` 指定扫描目录（默认 `/`），`--port` 指定监听端口，`--cache-dir` 和 `--log-dir` 指定缓存与日志目录。下例用单独端口，与桌面应用的默认端口错开。

@@ -11,16 +11,18 @@ jobs:
   build-arm64:
     name: Build arm64
     runs-on: macos-15
+    env:
+      RE2_DEPENDENCY_ROOT: ${{ github.workspace }}/build/release-deps/arm64
+      RE2_PREFIX: ${{ github.workspace }}/build/release-deps/arm64
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
 
-      - name: Install dependencies
-        run: brew install re2 abseil
-
-      - name: Prepare local RE2 dependencies
-        run: scripts/prepare-re2-deps.sh third_party/re2
+      - name: Build pinned dependencies for macOS 14
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          scripts/build-release-deps.sh arm64
 
       - name: Run fast tests
         run: make test-fast
@@ -48,16 +50,18 @@ jobs:
   build-intel:
     name: Build x86_64
     runs-on: macos-15-intel
+    env:
+      RE2_DEPENDENCY_ROOT: ${{ github.workspace }}/build/release-deps/x86_64
+      RE2_PREFIX: ${{ github.workspace }}/build/release-deps/x86_64
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
 
-      - name: Install dependencies
-        run: brew install re2 abseil
-
-      - name: Prepare local RE2 dependencies
-        run: scripts/prepare-re2-deps.sh third_party/re2
+      - name: Build pinned dependencies for macOS 14
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          scripts/build-release-deps.sh x86_64
 
       - name: Run fast tests
         run: make test-fast
@@ -87,12 +91,15 @@ jobs:
   release:
     name: Publish release
     needs: [build-arm64, build-intel]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write   # required for the token to create a Release
 
     steps:
+      - name: Checkout release notes from the tagged commit
+        uses: actions/checkout@v6.0.2
+
       - name: Download arm64 artifact
         uses: actions/download-artifact@v7.0.0
         with:
@@ -108,14 +115,21 @@ jobs:
       - name: Create GitHub Release with DMGs
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          mapfile -t dmgs < <(find dist -name '*.dmg')
-          if [[ ${#dmgs[@]} -eq 0 ]]; then
-            echo "::error::No DMG found to attach to the release"
-            exit 1
+          shopt -s globstar nullglob
+          dmgs=()
+          for arch in arm64 x86_64; do
+            matches=(dist/"$arch"/**/"MacEverything-$arch.dmg")
+            if (( ${#matches[@]} != 1 )) || [[ ! -s "${matches[0]}" ]]; then
+              echo "::error::Expected one nonempty MacEverything-$arch.dmg"
+              exit 1
+            fi
+            dmgs+=("${matches[0]}")
+          done
+          notes=(--generate-notes)
+          if [[ -f "docs/releases/$RELEASE_TAG.md" ]]; then
+            notes=(--notes-file "docs/releases/$RELEASE_TAG.md")
           fi
-          echo "Attaching: ${dmgs[*]}"
-          gh release create "${{ github.ref_name }}" "${dmgs[@]}" \
-            --repo "${{ github.repository }}" \
-            --title "MacEverything ${{ github.ref_name }}" \
-            --generate-notes
+          gh release create "$RELEASE_TAG" "${dmgs[@]}" --verify-tag \
+            --repo "$GITHUB_REPOSITORY" --title "MacEverything $RELEASE_TAG" "${notes[@]}"

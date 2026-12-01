@@ -12,6 +12,7 @@ mkdir -p "$test_dir"
 build_log="$test_dir/search-interactions-build.log"
 if ! xcodebuild -project MacEverything.xcodeproj -scheme MacEverything \
     -configuration Debug -derivedDataPath "$derived_data" \
+    RE2_DEPENDENCY_ROOT="${RE2_DEPENDENCY_ROOT:-$project_dir/third_party/re2}" \
     ENABLE_TESTABILITY=YES ENABLE_DEBUG_DYLIB=YES \
     CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build > "$build_log" 2>&1; then
   tail -80 "$build_log" >&2

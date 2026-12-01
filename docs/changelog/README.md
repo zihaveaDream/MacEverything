@@ -151,7 +151,7 @@
 | [147](147-release-1.5.40.md) | docs | MacEverything 1.5.40 发布说明（索引数据丢失修复 + 字段/缩放） | 2026-06-01 |
 | [148](148-release-1.5.41.md) | docs | MacEverything 1.5.41 发布说明（横向滚动/列重排/选中信息栏/多标签） | 2026-06-01 |
 | [149](149-release-1.5.42.md) | docs | MacEverything 1.5.42 发布说明（卡顿/输入法/留白/列自适应修复 + CD 自动发布） | 2026-06-02 |
-| [150](150-persistent-volume-indexes.md) | feature | 按磁盘保留索引与增量同步 | 工作区，未发布 |
+| [150](150-persistent-volume-indexes.md) | feature | 按磁盘保留索引与增量同步 | 已收录于 1.5.51 |
 | [151](151-search-stability-and-interaction.md) | bugfix | 搜索正确性、稳定性与交互完善 | 2026-09-05 |
 | [152](152-startup-sync-performance.md) | performance | 启动同步性能与顶部版本号（1.5.46） | 2026-09-08 |
 | [153](153-permission-and-database-explanations.md) | bugfix | 权限检测与磁盘数据库说明（1.5.47） | 2026-09-08 |
@@ -160,6 +160,7 @@
 | [156](156-instant-cache-sync-database-management.md) | bugfix/feature | 缓存秒开、同步提速与多数据库删除（1.5.50） | 2026-09-13 |
 | [157](157-ignore-disk-images-align-database-picker.md) | bugfix/ui | 忽略安装镜像数据库并左对齐数据库选择器（1.5.51） | 2026-09-13 |
 | [158](158-startup-zero-progress.md) | bugfix | 修复启动扫描 0 项与大索引恢复卡顿 | 2026-10-11 |
+| [159](../releases/v1.5.52.md) | release | 1.5.52 发布说明（缓存恢复、标签页搜索与使用说明） | 2026-12-01 |
 
 ## 历史统计（截至 2026-04-19）
 

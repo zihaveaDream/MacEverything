@@ -107,17 +107,16 @@ MCP 客户端通过标准输入输出启动 `MacEverythingMCP`，四个只读工
 
 ## 开发、验证与交付
 
-命令入口与 Git 操作保留在 Orb Ubuntu。首轮使用 Linux 编译器做回归与 macOS 目标源码检查；用户追加生成 DMG 后，通过 OrbStack `mac` 调用宿主 Xcode 与打包工具，完成原生构建。应用目标依旧是 macOS。
+Linux 可在仓库根目录运行可移植测试。应用与 DMG 由 macOS 上的 Xcode 和系统打包工具构建。
 
 ```sh
-# 在 Orb Ubuntu 中运行可移植测试
-orb -m ubuntu bash -lc 'cd /Users/r3d/Documents/myProject/MacEverything && SWIFT_TOOLCHAIN_ROOT=/home/r3d/.local/share/swiftly/toolchains/6.2.3 SWIFTC=/home/r3d/.local/share/swiftly/toolchains/6.2.3/usr/bin/swiftc make test-fast'
+make test-portable
 ```
 
 Linux 测试使用实际生产代码、Linux Swift 附带的 CoreFoundation/libdispatch，以及系统 RE2。工具链安装依据 [Swift Linux 官方指南](https://www.swift.org/install/linux/)。扩展引擎测试入口为 `scripts/run-search-tests-linux.sh`，设置 `SANITIZE=1` 可启用地址和未定义行为检查。
 
 `scripts/check-macos-sources-linux.sh` 让 Linux 编译器读取共享 macOS SDK，检查全部 App/Bridge/Core 源码；它不执行链接或 GUI。`scripts/check-project-resources.py` 检查本地化、占位符、Xcode Swift 文件注册及 plist。
 
-macOS 原生流程为 `make test-fast`（或 `scripts/run-core-tests.sh --fast`）、`xcodebuild`、`scripts/create-dmg.sh`，DMG 放 `artifacts/`。本次追加打包已完成原生快速回归和 arm64 安装包，原生界面验收尚未执行。Git 推送只能使用 `fork`，当前工作区未配置该 remote，因此保留为待审查的工作区修改。
+macOS 使用 `make test-fast` 运行核心、桥接、Swift、交互与资源检查。发布脚本调用 `xcodebuild` 和 `scripts/create-dmg.sh`，将 DMG 放入 `artifacts/`。维护者通过 `fork` 推送版本标签后，GitHub Actions 发布两种架构的安装包。[开发与验证](../README.md#开发与验证)
 
 完整问题清单见[项目检查与优化](optimization/2026-09-05-project-review.md)，执行经过见[工作日志](optimization/work-log.md)，实际检查结果及手工验收见[验证记录](optimization/validation.md)。
