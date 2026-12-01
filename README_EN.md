@@ -199,4 +199,6 @@ make daemon
 
 ## Acknowledgements
 
-Thanks to [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) for the code this project builds on, to [Everything](https://www.voidtools.com/) for inspiring the search interface and query syntax, and to the [linuxdo community](https://linux.do/) for discussions and feedback.
+- Thanks to the authors and contributors of [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) for the search engine, interface and integrations this project builds on.
+- Thanks to [Everything](https://www.voidtools.com/) for inspiring the search interface and query syntax.
+- Thanks to the [LINUX DO](https://linux.do/) community for testing and feedback.

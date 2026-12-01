@@ -169,8 +169,10 @@ make daemon
 | `tests/` · `MacEverythingUITests/` · `scripts/` | 核心与界面回归、构建、签名和打包 |
 | `docs/` · `benchmarks/` | [项目指南](docs/project-guide.md)、[变更记录](docs/changelog/README.md)、[发布说明](docs/releases/v1.5.52.md)和可复现实验 |
 
+本项目遵循 [MIT 许可证](LICENSE)。
+
 ## 致谢
 
-感谢 [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) 提供本项目的开发基础，感谢原项目作者及贡献者在搜索引擎、界面和工具集成上的工作。感谢 [Everything](https://www.voidtools.com/) 带来的文件检索与查询语法灵感，也感谢 [LINUX DO](https://linux.do/) 社区的测试与反馈。
-
-本项目遵循 [MIT 许可证](LICENSE)。
+- 感谢 [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) 的作者及贡献者，为本项目的搜索引擎、界面和工具集成奠定基础。
+- 感谢 [Everything](https://www.voidtools.com/) 带来的文件检索与查询语法灵感。
+- 感谢 [LINUX DO](https://linux.do/) 社区的测试与反馈。
