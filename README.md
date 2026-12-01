@@ -1,245 +1,176 @@
-<p align="center">
-  <img src="MacEverything/Assets.xcassets/AppIcon.appiconset/icon_256.png" alt="MacEverything" width="112" />
-</p>
+<div align="center">
 
-<h1 align="center">MacEverything</h1>
-<p align="center"><b>记得一点文件名，就能找回那个文件。</b><br/>为 macOS 打造的原生文件搜索工具：文件名、路径、中文首字母，以及拔掉硬盘后仍可查询的文件索引。</p>
-<p align="center"><b>中文</b> · <a href="README_EN.md">English</a></p>
-<p align="center"><a href="https://github.com/zihaveaDream/MacEverything/releases">下载体验</a> · <a href="#本次二次开发的增强">功能增强</a> · <a href="#搜索速查">搜索速查</a> · <a href="#设置索引范围">索引设置</a> · <a href="#搜文件内容">全文搜索</a> · <a href="#开发与验证">开发文档</a></p>
-<p align="center">
-  <img src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple" alt="macOS 14+" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/interface-中文%20%2F%20English-orange" alt="中英文界面" />
-  <img src="https://img.shields.io/badge/MCP-compatible-blueviolet" alt="MCP Compatible" />
-</p>
+# MacEverything
 
-找下载过的文档、定位项目源码、确认备份在哪块硬盘上——不用记住完整目录，也不用逐层翻 Finder。按下 **`Option+Space`**，输入片段，再用类型、路径、日期或大小缩小范围。
+**在 Mac 上按文件名、路径或中文首字母找文件。备份盘拔了，也能查出文件在哪块盘上。**
 
-本项目基于 [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) 二次开发，在原有搜索引擎与查询能力上，持续完善多磁盘索引、启动同步和日常交互。下文描述**当前源码**；下载前请查看 Release 说明，安装包可能尚未包含全部增强。
+简体中文 · [English](README_EN.md)
 
-## 先下载，试着找一个文件
+[![版本 1.5.52](https://img.shields.io/badge/version-v1.5.52-186658?style=flat-square)](docs/releases/v1.5.52.md)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-30343B?style=flat-square&logo=apple)](#安装)
+[![MIT](https://img.shields.io/badge/License-MIT-46759B?style=flat-square)](LICENSE)
 
-**系统要求：macOS 14 或更新版本。**
+[下载 Apple Silicon 版](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-arm64.dmg) · [下载 Intel 版](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-x86_64.dmg)
 
-1. 打开 [Releases](https://github.com/zihaveaDream/MacEverything/releases)，选择与你的 Mac 芯片对应的 DMG：Apple Silicon 使用 `arm64`，Intel 使用 `x86_64`。以实际发布附件为准；若没有对应安装包，可按下文从源码构建。
-2. 打开 DMG，将 `MacEverything.app` 拖到「应用程序」，从应用程序目录启动。
-3. 根据应用提示，在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权。首次扫描耗时取决于文件数量、索引范围和存储设备。
-4. 按 `Option+Space` 唤出窗口，输入 `readme`、`*.pdf` 或一个中文文件名片段。
+[核心特点](#核心特点) · [界面截图](#界面截图) · [功能清单](#功能清单) · [搜索速查](#搜索速查) · [脚本与-ai-工具](#脚本与-ai-工具) · [开发与验证](#开发与验证) · [致谢](#致谢)
 
-`Option+Space` 可显示或隐藏窗口，`Cmd+,` 打开全局快捷键设置。搜索框旁的齿轮和菜单栏图标都能打开完整设置。可在「通用」启用登录时启动或隐藏 Dock 图标，也可用 `open -a MacEverything --args --minimized` 在后台启动。授权后可点「重新检测」，若仍提示受限，彻底退出后重新打开。更新临时签名的构建后，可能需要重新添加当前应用副本。[权限检测说明](docs/changelog/153-permission-and-database-explanations.md)
+</div>
 
-## 本次二次开发的增强
+## 核心特点
 
-| 增强 | 你能直接感受到的变化 |
+- **硬盘离线也能查。** 本机和每个可识别的外接卷各有一份索引。搜索结果带有来源磁盘，即使两块备份盘同名，也能确定要接哪一块。重新接上后，应用会核对磁盘身份并追踪变化。
+- **打开窗口就能用已有缓存。** 启动时优先恢复本机索引，外接库和搜索加速索引随后在后台加载。v1.5.52 改进了大索引的变更日志恢复，并在状态栏区分「正在恢复已保存的索引」和实际扫描。
+- **一个窗口保留多组搜索。** 可以在一个标签查项目源码，在另一个标签搜文档正文。切换标签时，查询词、标题、选中项和列表跟随当前标签。快速输入时，应用会取消旧查询。
+- **从结果直接处理文件。** 按路径或类型缩小结果，再用 `Cmd+F` 二次查找。可以并排预览、多选复制、定位 Finder，也能按工作习惯排列结果列，重启后保留布局。
+
+## 界面截图
+
+以下为 v1.5.52 的中文界面。演示索引只收录复制到临时目录的项目源码和说明文件。设置窗口使用独立的默认配置。
+
+### 文件名搜索
+
+输入 `search ext:swift`，在 206 条演示记录中找到 9 个匹配项。点击图片可查看原尺寸。
+
+<p align="center"><a href="assets/screenshots/search-window.png"><img src="assets/screenshots/search-window.png" alt="文件名搜索命中 SearchInput.swift、SearchOptions.swift 等 9 项，列表显示路径、扩展名和大小" width="880"></a></p>
+
+### 搜索设置与语法帮助
+
+| 搜索与结果 · 最近更改上限、回车动作、匹配方式 | 语法帮助 · 布尔运算、通配符、RE2 正则 |
+| :---: | :---: |
+| [<img src="assets/screenshots/search-options.png" alt="搜索与结果设置" width="430">](assets/screenshots/search-options.png) | [<img src="assets/screenshots/syntax-guide.png" alt="内置搜索语法帮助" width="430">](assets/screenshots/syntax-guide.png) |
+
+## 安装
+
+1. 在「关于本机」查看芯片，Apple Silicon 选择 `arm64`，Intel 选择 `x86_64`。两个版本均支持 macOS 14 及以上。[全部发行版本](https://github.com/zihaveaDream/MacEverything/releases)
+2. 打开 DMG，将应用拖入「应用程序」并从那里启动。要索引受保护目录，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权，再回到应用点「重新检测」。若更新后仍提示受限，退出并重新打开，必要时重新添加当前应用。[权限检测说明](docs/changelog/153-permission-and-database-explanations.md)
+3. 按 **`Option+Space`** 唤出窗口，输入文件名片段或 `*.pdf`。若项目在自定义目录，打开搜索框旁的齿轮，在「索引范围」中添加目录并重建索引。首次扫描完成后，同一范围内的后续变更可以增量更新。
+
+## 功能清单
+
+### 磁盘与索引
+
+| 场景 | 使用方式与行为 |
 | --- | --- |
-| **外接硬盘独立索引** | 每个可识别的外接卷单独保存索引，可搜索全部数据库，也可只搜索本机或某个卷。同名卷按磁盘标识区分。 |
-| **拔盘后继续找文件** | 未连接的硬盘保留文件名与路径，先查到文件在哪块盘，再连接打开。离线检索使用已保存记录，不代表文件当前可读取。 |
-| **本机缓存优先启动** | 先把可查询的本机缓存交给界面，再后台加载外接库、追赶文件变更和构建加速索引，减少外接库拖慢启动的情况。 |
-| **更高效的启动同步** | 合并历史事件中重复的目录重扫，批量写入启动变更，并缓存重复汉字的拼音首字母转换。 |
-| **数据库管理** | 在「管理数据库」中清理已断开且当前没有同步任务的外接库。删除对象是保存的索引，磁盘上的文件会保留。 |
-| **忽略安装镜像卷** | 挂载的 DMG、ISO 等临时镜像不再新建独立库；镜像文件本身仍可在本机索引中找到，旧镜像库可手动清理。 |
-| **最近更改数量可配置** | 空查询可显示最近变动或空列表；最近记录上限支持 **100～10,000**，分批滚动加载，独立于搜索结果上限。 |
-| **更顺手的结果操作** | 快捷类型筛选、路径筛选、多选、Quick Look、拖放、可调整结果列与视图缩放；文件操作失败会给出反馈。 |
-| **输入与查询稳定性** | 改善中文输入法组字、过期查询取消、多窗口历史同步、分页删除与复杂过滤条件组合。 |
-| **更清楚的状态说明** | 最近列表不再冒充搜索匹配数；数据库在线/离线状态和当前进程的权限检测都有对应说明。 |
+| 同时找本机和备份盘 | 数据库选择器可选「全部数据库」「本机」或某个卷。离线记录保留名称、路径、大小和修改时间，可复制名称与路径。打开、预览或修改文件时需要接回原盘。 |
+| 管理外接库 | 「管理数据库」显示条目数、卷标识、最近挂载位置和连接状态。同一卷改名或换挂载位置后可更新路径。断开且未在同步的库可手动清理，磁盘文件会保留。挂载 DMG、ISO 等安装镜像时会跳过临时卷。 |
+| 迁移旧索引 | 索引保存在 `~/Library/Application Support/com.maceverything.app/`。升级时先备份旧库，缺少卷身份的旧记录保留为离线的「历史索引」。[磁盘索引与迁移](docs/changelog/150-persistent-volume-indexes.md) |
+| 选择扫描范围 | 默认涵盖应用程序和存在的常用用户目录、公共文件夹、iCloud 云盘。可另加目录、只索引某个外接盘子目录，选择是否扫描隐藏项、系统文件和应用包内部，按目录或名称模式排除 `node_modules`、`*.tmp` 等。修改范围或排除后按 `Cmd+Shift+R` 重建。 |
+| 追赶文件变化 | 支持实时监控、手动刷新和自动索引维护。后台按 FSEvents 日志增量同步，合并重复的目录重扫、批量写入变更并复用汉字首字母。磁盘中断、权限不足或重扫不完整时保留已知记录，后续重试。 |
+| 查看索引状态 | 状态栏显示缓存恢复、扫描或同步进度、条目数、内存用量与查询耗时。「索引文件信息」列出本机、外接库及全文索引的磁盘占用。 |
 
-这些增强建立在上游已有的文件搜索、全文索引、查询语法、HTTP API 和 MCP 能力之上。实现与回归记录见[多磁盘索引](docs/changelog/150-persistent-volume-indexes.md)、[缓存与同步优化](docs/changelog/156-instant-cache-sync-database-management.md)、[安装镜像处理](docs/changelog/157-ignore-disk-images-align-database-picker.md)。
+### 搜索与多任务
 
-## 看得见的功能
-
-以下为 **v1.5.51 中文界面的真实窗口截图**，仅展示设置与内置帮助；没有使用本机私人文件列表，也没有合成搜索结果。英文界面跟随 macOS 首选语言切换。
-
-### 搜索习惯，由你决定
-
-在「设置 → 搜索与结果」可选择空查询显示最近更改或空列表，分别设置最近更改数量（默认 100）和文件搜索结果上限（默认 10,000，两者均可设为 100～10,000）。默认边输入边搜索，关闭后按回车提交。这里也可设置拼音首字母搜索、路径搜索加速和默认匹配方式。关闭路径加速可减少内存占用。
-
-<p align="center"><img src="assets/screenshots/search-settings.jpg" alt="搜索与结果设置：最近更改数量、拼音首字母、路径加速、Enter 操作和搜索选项" width="760" /></p>
-
-### 从一个词到一组条件
-
-按 `Cmd+?` 打开搜索语法帮助，查看布尔运算、通配符、扩展名和大小条件。「帮助」菜单和搜索设置还提供独立的正则表达式参考。
-
-<p align="center"><img src="assets/screenshots/query-help.jpg" alt="内置搜索语法帮助：AND、OR、NOT、Glob、正则、扩展名与大小过滤示例" width="650" /></p>
-
-## 日常搜索，少走几步
-
-- **文件名与路径一起搜**　普通词默认匹配文件名和完整路径，空格分隔的多个词按 AND 组合。记得目录片段和文件名片段就够了。
-- **中文首字母**　开启后，可以用 `hyjy` 查找“会议纪要”等中文名称，也可以直接输入中英文片段。
-- **输入与历史**　查询语法和结果中的命中部分会高亮。按 Tab 接受历史或关键词补全，点时钟按钮重用以前的查询。「搜索与结果」可关闭或清空历史，默认保留 200 条，上限可设为 0～5,000。
-- **匹配方式**　搜索框旁的 `.*`、`Aa`、`W`、`FN` 分别切换正则、区分大小写、整词和完整文件名匹配。对应快捷键是 `Cmd+R`、`Cmd+I`、`Cmd+B`、`Cmd+U`。
-- **缩小结果范围**　可按文件、文件夹、应用、文档、图片、代码、压缩包筛选，再按路径片段缩小范围。设置里可切换新查询无匹配时是否自动恢复「全部」。按 `Cmd+F` 在当前结果中查找，文件列表按名称筛选，全文列表按名称或命中片段筛选。
-- **并行搜索**　`Cmd+N` 新建独立搜索窗口，`Cmd+T` 新建标签，`Cmd+W` 关闭当前标签。`Cmd+1…9` 选择标签，`Ctrl+Tab` / `Ctrl+Shift+Tab` 前后切换。标签可拖动排序，右键可关闭其他标签或右侧标签。
-
-### 操作搜索结果
-
-| 在文件名结果列表中 | 操作 |
+| 功能 | 怎么用 |
 | --- | --- |
-| 选择和打开 | `↑` / `↓` 移动选中项，双击或在列表中按回车打开。`Cmd+单击` 逐项增减选择，`Shift+单击` 连选。底部显示选中项数和所选文件的合计大小。 |
-| 查看位置或预览 | `Cmd+双击` 在 Finder 中定位（全文结果也支持 `Cmd+单击`）。Space 打开 Quick Look，`Option+P` 切换随选中项更新的窗口预览面板。 |
-| 复制或拖出 | `Cmd+C` 复制选中的文件，`Cmd+Shift+C` 复制完整路径。右键还可复制名称，或在 Finder、终端中打开所在目录。可将文件拖到其他应用。 |
-| 重命名或删除 | `F2` 重命名单个文件，`Cmd+Delete` 将选中项移入废纸篓。即时搜索时可将搜索框的回车操作设为重命名已选文件。 |
+| 输入与匹配 | 文件名和完整路径均可匹配。开启拼音首字母后可用 `hyjy` 找「会议纪要」。中文输入法组字时回车确认输入。输入框会高亮语法，Tab 接受历史或关键词建议。可关闭路径加速以节省内存。 |
+| 匹配选项与宏 | `.*`、`Aa`、`W`、`FN` 分别切换正则、区分大小写、整词和完整文件名，对应 `Cmd+R/I/B/U`。在「搜索宏」把 `mycode` 定义为 `ext:swift;py;go`，以后用 `mycode: report` 即可查这几类文件。 |
+| 最近更改与历史 | 空查询可显示最近更改或空列表。最近更改默认 100 条，文件搜索默认最多 10,000 条，两者独立可调（100～10,000）。滚动可继续加载，底栏会区分最近记录数和搜索匹配数。时钟按钮可重用跨窗口的查询历史，历史可关闭、清空或设上限（默认 200，最多 5,000）。 |
+| 标签与窗口 | `Cmd+T/W` 新建或关闭标签，`Cmd+1…9` 直达标签，`Ctrl+Tab` / `Ctrl+Shift+Tab` 前后切换。标签可拖动排序，右键可关闭其他标签或右侧标签。`Cmd+N` 另开搜索窗口。 |
+| 缩小结果范围 | 快捷筛选支持文件、文件夹、应用、文档、图片、代码、压缩包，可叠加路径片段。可设置新查询无匹配时自动恢复「全部」。`Cmd+F` 在文件列表中筛名称，在全文列表中筛名称或命中片段。 |
+| 唤出与输入习惯 | `Option+Space` 显示或隐藏窗口，`Cmd+,` 修改全局快捷键。可登录启动、隐藏 Dock 图标、从菜单栏唤出，或以 `--minimized` 后台启动。支持边输入边搜，也可关闭后用回车提交。界面跟随 macOS 的中英文偏好。 |
 
-默认按相关度排序。点名称、扩展名、路径、大小或修改日期的列头可更改排序。右键列头选择可见列（包括创建日期、访问日期和文件类型），拖动列头重排名称以外的列，拖动分隔线调宽，双击分隔线自动适配。「外观」可调整强调色和行密度，`Cmd++` / `Cmd+-` 缩放视图，`Cmd+0` 还原。
+### 结果操作
+
+| 操作 | 鼠标或快捷键 |
+| --- | --- |
+| 选中与打开 | 方向键移动，双击或在列表中按回车打开。`Cmd+单击` 增减选中项，`Shift+单击` 连选。底栏显示选中项的信息，多选时汇总数量和文件大小。 |
+| 定位与预览 | 文件名列表中 `Cmd+双击` 在 Finder 中定位，全文列表也支持 `Cmd+单击` 定位。Space 打开 Quick Look，`Option+P` 切换随选中项更新的窗口内预览面板。 |
+| 文件操作 | `Cmd+C` 复制文件，`Cmd+Shift+C` 复制完整路径，右键可复制名称或在 Finder、终端中打开所在目录。支持拖出文件、`F2` 重命名和 `Cmd+Delete` 移入废纸篓。即时搜索时可将搜索框的回车设为重命名已选文件。 |
+| 列与布局 | 默认按相关度排序，可按名称、扩展名、路径、大小或修改日期排序。右键列头可增减列，包括创建日期、访问日期和类型。拖动列头重排，拖动边界调宽，双击边界自动适宽，宽表可横向滚动。可调整行密度和强调色，用 `Cmd++`、`Cmd+-` 缩放，`Cmd+0` 还原。 |
+
+### 搜文件内容
+
+1. 打开「设置 → 索引文件信息 → 内容设置」，添加 `md`、`cpp` 等需要的扩展名并点「应用」。**新安装时全文开关已开启，扩展名列表为空。**
+2. 在「搜索文本内容」设置单文件大小上限（默认 1 MB）。可沿用主索引的目录和排除规则，或在已索引的本机文件中缩小范围。这里也可以重建或清除全文索引。
+3. 选「本机」或「全部数据库」，输入 `infile:meeting notes`。前缀后的整段文字都是要查找的原文。结果显示文件路径和高亮片段。关键词至少需要 3 个 UTF-8 字节，界面最多显示设置上限与 200 中的较小值。外接卷提供文件名和路径检索。
+
+下图的三个文件都在正文中提到 `Quick Look`。如补全提示 `content:`，请手动输入 `infile:` 进入全文模式。
+
+<p align="center"><a href="assets/screenshots/content-search.png"><img src="assets/screenshots/content-search.png" alt="infile:Quick Look 命中三个 Swift 文件，结果高亮显示正文中的匹配短语" width="880"></a></p>
 
 ## 搜索速查
 
-| 想找什么 | 输入示例 |
+| 要找的东西 | 输入 |
 | --- | --- |
-| 文件名或路径包含某个片段 | `readme` |
-| 同时包含两个片段 | `project pdf` |
-| PDF 文件 | `*.pdf` |
-| 多种源码扩展名 | `ext:swift;h;cpp` |
-| 大于 1 MB 的文件 | `size:>1mb` |
-| 100 KB 到 5 MB 的文件 | `size:100kb..5mb` |
-| 今天修改的文档 | `dm:today doc:` |
-| 近七天修改的 Swift 文件 | `dm:last7days ext:swift` |
-| 文件夹 | `type:folder backup` |
-| 限定或排除路径 | `config path:Projects nopath:node_modules` |
-| 列出路径匹配 `local/bin` 的目录的直接子项 | `/local/bin/*` |
-| 包含空格的精确短语 | `"meeting notes"` |
-| 任意一个词，并排除草稿 | `<report \| invoice> !draft` |
-| 区分大小写的完整文件名 | `case:wfn:"Makefile"` |
-| 正则再叠加扩展名条件 | `regex:"^test_.*" ext:py` |
-| 在图形界面按大小排列 PDF，并显示路径和大小 | `ext:pdf sort:size columns:path;size` |
-| 在已建全文索引的本机文件中查找 TODO | `infile:TODO` |
+| 名称或路径中包含片段，同时满足多个词 | `readme` · `project pdf` |
+| 通配符与连续短语 | `*.pdf` · `"meeting notes"` |
+| 多种扩展名 | `ext:swift;h;cpp` |
+| 大于 1 MB，或介于 100 KB 和 5 MB 之间 | `size:>1mb` · `size:100kb..5mb` |
+| 今天修改的文档，或近七天修改的 Swift 文件 | `dm:today doc:` · `dm:last7days ext:swift` |
+| 名称匹配的文件夹，或指定目录的直接子项 | `type:folder backup` · `/local/bin/*` |
+| 包含项目路径并排除依赖目录 | `config path:Projects nopath:node_modules` |
+| 二选一并排除草稿 | `<report \| invoice> !draft` |
+| 大小写完全一致的文件名 | `case:wfn:"Makefile"` |
+| 正则后叠加扩展名 | `regex:"^test_.*" ext:py` |
+| 用查询调整界面中的排序和列 | `ext:pdf sort:size columns:path;size` |
+| 查找已索引文本中的 TODO | `infile:TODO` |
 
-常用条件还包括 `parent:`（直接父目录的完整路径）、`depth:`（目录深度）、`dc:`（创建日期）、`da:`（访问日期）、`len:`（文件名的 UTF-8 字节数）、`ww:`（整词）和 `nocase:`（忽略大小写）。日期支持具体日期和范围，大小支持 `size:large` 等预设。通配符 `*` 匹配任意长度，`?` 匹配一个字节，例如 `report?.txt` 可匹配 `report1.txt`。查询开头的 `~/` 会展开为用户主目录，非 ASCII 查询支持 NFC/NFD 归一化。
+还可用 `parent:` 限定直接父目录、`depth:` 限定目录深度、`len:` 限定文件名 UTF-8 字节数，或用 `dc:`、`da:` 按创建或访问日期过滤。`~/` 可以在查询开头展开。内置类型宏包括 `audio:`、`video:`、`pic:`、`doc:`、`exe:`、`zip:`。按 `Cmd+?` 可打开语法帮助，「帮助」菜单还有单独的正则参考。[查询行为与边界](docs/architecture-current.md#查询行为)
 
-内置类型宏有 `audio:`、`video:`、`pic:`、`doc:`、`exe:` 和 `zip:`。在「设置 → 搜索宏」添加名称 `mycode`、展开内容 `ext:swift;py;go`，以后输入 `mycode: report` 就能在这些类型中查找 report。正则使用 RE2，需要在正则后附加条件时，把表达式放进双引号。[查询语义与示例](docs/architecture-current.md#查询行为)
-
-## 设置索引范围
-
-本机默认扫描应用程序目录以及存在的桌面、下载、文稿、图片、影片、音乐、公共文件夹和 iCloud 云盘。找不到放在其他目录的项目时，先将其加入「设置 → 索引范围」，再重建索引。
-
-- **索引范围与排除**　可添加多个目录，选择是否索引隐藏项、系统文件和应用包内部，按文件夹或名称模式（如 `node_modules`、`*.tmp`）排除。范围和排除规则修改后，点「立即重建索引」或按 `Cmd+Shift+R`。索引范围页也可恢复默认配置。
-- **刷新与维护**　可选择实时监控文件变动或手动刷新，在「通用」切换自动索引维护。搜索窗口的状态栏显示缓存加载、扫描、同步或实时监控状态，也能查看索引条数、内存占用和查询耗时。
-- **索引文件信息**　可查看本机、外接卷与全文索引占用的磁盘空间及记录数，以及本机和全文索引的文件与写前日志（WAL）路径。
-
-## 搜文件内容
-
-1. 首次使用时，**全文索引开关默认开启，扩展名列表为空**。打开「设置 → 索引文件信息 → 内容设置」，添加需要的扩展名（如 `md`、`cpp`），点「应用」开始建索引。
-2. 「设置 → 搜索文本内容」可调整单文件大小上限（默认 1 MB），沿用主索引的目录与排除规则，或在已索引的本机文件中缩小范围。这里也可以重建或清除全文索引。日常增量索引会跳过未变动的文件。
-3. 选择「本机」或「全部数据库」，输入 `infile:TODO`。前缀后的整段文字都是搜索词，例如 `infile:meeting notes` 查找连续的 `meeting notes`。结果可显示命中片段和高亮。「搜索与结果」可切换片段显示。
-
-如果搜索框补全提示 `content:`，请手动输入 `infile:` 进入全文模式。关键词至少需要 3 个 UTF-8 字节（一个常用汉字即可）。图形界面最多显示设置上限与 200 中的较小值。外接卷只提供文件名和路径检索。
-
-## 外接硬盘：先找位置，再接硬盘
-
-搜索页的数据库选择器可切换全部数据库、本机或单个卷。「管理数据库」显示卷标识、最近挂载位置、连接状态和条目数（含文件和文件夹）。各卷优先以 UUID 区分。拔出后仍可查找和复制已保存的名称与路径，重新连接时优先增量同步。要打开、预览或修改文件，请先连接原磁盘。
-
-数据库保存在 `~/Library/Application Support/com.maceverything.app/`。清理不再需要的离线索引请使用「管理数据库」。挂载的安装镜像会被忽略；旧版本留下的镜像库不会自动删除。
-
-## AI 与脚本也能调用
-
-### MCP
-
-内置 [Model Context Protocol](https://modelcontextprotocol.io/) 服务器，可通过应用菜单配置 Claude Code、Cursor、Claude Desktop 等客户端。
-
-| 工具 | 用途 |
-| --- | --- |
-| `search_files` | 搜索文件名与路径 |
-| `search_content` | 搜索已索引的本机文件内容 |
-| `recent_files` | 获取最近修改记录 |
-| `index_status` | 查看索引状态与统计 |
-
-客户端通过 stdio 启动 `MacEverythingMCP`，由它访问运行中的本机 HTTP 服务。菜单生成的客户端配置使用默认端口。如果修改了 HTTP 端口，请在客户端配置的 `args` 中填入匹配的参数，例如 `["--port", "19861"]`。
+## 脚本与 AI 工具
 
 ### 本机 HTTP API
 
-桌面应用默认在本机回环地址的 `19860` 端口提供 HTTP 服务。「设置 → 通用 → HTTP API」可关闭服务或修改端口（1024～65535）。以下示例使用默认端口。
+桌面应用默认监听 `127.0.0.1:19860`，开关与端口在「设置 → 通用 → HTTP API」。先获取磁盘 ID，再把 `database=<id>` 加到文件搜索或最近更改查询。结果中的 `databaseID`、`databaseName`、`online` 标明来源与连接状态。
 
 ```bash
-curl 'http://localhost:19860/api/search?q=readme&limit=10'
-curl 'http://localhost:19860/api/search/content?q=TODO'
-curl 'http://localhost:19860/api/recent?limit=20'
-curl 'http://localhost:19860/api/databases'
-curl 'http://localhost:19860/api/status'
+curl 'http://127.0.0.1:19860/api/databases'
+curl 'http://127.0.0.1:19860/api/search?database=local&q=readme&limit=10'
+curl 'http://127.0.0.1:19860/api/search/content?q=TODO&limit=10'
 ```
 
-从 `/api/databases` 取得 ID 后，可用 `database=<id>` 限定文件搜索与最近记录。文件结果含 `databaseID`、`databaseName`、`online`。两个搜索接口和最近记录均支持 `limit`（默认 100，最高 10,000）。
-
-| 服务与索引管理 | 接口 |
+| 用途 | 接口 |
 | --- | --- |
-| 检查服务、查看本机索引内存用量 | `GET /api/health`、`GET /api/memory` |
-| 读取或更新全文索引的扩展名和大小上限 | `GET /api/content/config`、`POST /api/content/config` |
-| 重建文件索引或全文索引 | `POST /api/index/rebuild`、`POST /api/content/rebuild` |
+| 文件搜索、全文搜索、最近更改 | `GET /api/search` · `GET /api/search/content` · `GET /api/recent` |
+| 列出数据库、索引状态、服务健康与内存占用 | `GET /api/databases` · `GET /api/status` · `GET /api/health` · `GET /api/memory` |
+| 读写全文配置、请求重建 | `GET /api/content/config` · `POST /api/content/config` · `POST /api/index/rebuild` · `POST /api/content/rebuild` |
 
-索引与搜索在本机运行，AI 客户端如何处理返回数据取决于客户端。[完整 HTTP 参数与返回值](docs/architecture-current.md#http-接口与错误)
+三个列表接口的 `limit` 默认 100，上限 10,000。[HTTP 参数与返回值](docs/architecture-current.md#http-接口与错误)
 
-## 性能：有依据，也有边界
+### MCP
 
-搜索引擎使用名称/路径 Trigram 倒排索引、扩展名索引、SoA 数据布局与 SIMD；文件变更由 FSEvents 追踪，快照与 WAL 保留索引。启动先提供缓存，再后台同步。实际速度受文件数量、查询条件、权限、磁盘和缓存状态影响。
+打开「MCP 集成」可为 Claude Code、Cursor 或 Claude Desktop 配置本应用。客户端通过 stdio 启动 `MacEverythingMCP`，它从本机 HTTP 服务取数。四个只读工具分别是文件搜索 `search_files`、全文搜索 `search_content`、最近记录 `recent_files` 和索引状态 `index_status`。自定义 HTTP 端口时，在客户端的 `args` 中设置相同端口，例如 `["--port", "19861"]`。
 
-[2026-09-08 启动对照实验](benchmarks/bench_local_startup.md)使用独立的 **20,000 文件、1,000 目录**语料，优化前后各交替运行三次：
+## 启动性能
 
-| 指标（三次中位数） | 优化前 | 优化后 |
+在 20,000 个文件、1,000 个目录的固定语料上，交替运行优化前后版本各三次。下表为热文件缓存下，核心引擎完成同步和索引加速准备的中位数。窗口创建和首次全盘扫描使用不同的计时范围。[启动基准与复现步骤](benchmarks/bench_local_startup.md)
+
+| 场景 | 优化前 | 优化后 |
 | --- | ---: | ---: |
-| 旧缓存修复：同步与加速索引全部完成 | 1,790.834 ms | 330.463 ms |
-| 无变化重启：同步与加速索引全部完成 | 354.522 ms | 64.485 ms |
-
-这是热文件缓存下的 Core 工作区对照，不包含窗口创建，不是上游版本对比，也不能外推整盘扫描时间。复现步骤、全部样本与正确性检查均在基准文档中。更多历史数据见[搜索基准](docs/benchmark/README.md)与[字符串搜索报告](docs/string_search_benchmark_report.md)。
+| 修复旧缓存并完成同步 | 1,790.834 ms | 330.463 ms |
+| 文件无变化时重启 | 354.522 ms | 64.485 ms |
 
 ## 开发与验证
 
-构建需要 macOS 14+、完整 Xcode 15+ 和 RE2/Abseil。发布脚本校验应用、MCP 和嵌入库的架构与最低 macOS 版本。已有兼容依赖时可通过 `RE2_DEPENDENCY_ROOT` 选择其目录，否则脚本可用 CMake 从固定版本的源码构建。
+使用 macOS 14+ 和完整 Xcode 15+。发布脚本调用 `xcodebuild` 和 `scripts/create-dmg.sh`，验证应用、MCP 和嵌入库的架构、最低系统版本及签名，将 DMG 写入 `artifacts/`。它可复用兼容的 RE2/Abseil 目录（`RE2_DEPENDENCY_ROOT`），也可用 CMake 构建固定版本的依赖。
 
 ```bash
 git clone https://github.com/zihaveaDream/MacEverything.git
 cd MacEverything
 brew install cmake
-
-# 本地单架构打包，也可同时传入 arm64 x86_64
-scripts/build-release-dmgs.sh arm64
-# Intel Mac 使用：scripts/build-release-dmgs.sh x86_64
+scripts/build-release-dmgs.sh arm64 x86_64
 ```
 
-安装包位于 `artifacts/`，应用内已包含运行所需的库。推送版本标签后，GitHub Actions 会分别测试和构建两个架构，再将两个 DMG 附到同一 Release。发布正文优先使用标签对应的说明文件，例如 [v1.5.52 发布说明](docs/releases/v1.5.52.md)。
-
-日常开发可用 Homebrew 准备当前架构的依赖，供下面的 `make` 命令使用。
-
 ```bash
+# 开发和测试使用当前 Mac 架构的依赖
 brew install re2 abseil
 scripts/prepare-re2-deps.sh third_party/re2
-```
-
-无界面 CLI 守护进程可独立提供检索与 HTTP 服务。`--root` 指定扫描目录（默认 `/`），`--port` 指定监听端口，`--cache-dir` 和 `--log-dir` 指定缓存与日志目录。下例用单独端口，与桌面应用的默认端口错开。
-
-```bash
+make test-fast
 make daemon
 ./maceverything-daemon --port 19861 --root "$HOME/Documents"
 ```
 
-验证入口：
-
-```bash
-make test-fast       # 原生快速回归、桥接检查、Swift 与资源检查
-make test-slow       # 较慢的扫描、事件及端到端检查
-make test-all        # 全部核心测试
-make test-portable   # 可移植逻辑检查（也支持 Linux）
-```
-
-核心测试覆盖查询、内容搜索、持久化恢复、多卷隔离、离线重启、事件同步与取消；Swift 检查覆盖输入、历史、分页和权限探测。真实 FSEvents、实体磁盘与 GUI 仍需 macOS 验收。
+守护进程也可用 `--cache-dir`、`--log-dir` 指定缓存与日志目录。慢速原生回归用 `make test-slow`，全部核心测试用 `make test-all`，Linux 可移植检查用 `make test-portable`。
 
 | 目录 | 内容 |
 | --- | --- |
-| `MacEverything/App/` | SwiftUI 界面、设置、窗口与文件操作 |
-| `MacEverything/Bridge/` | Objective-C++ 桥接 |
-| `MacEverything/Core/` | C++20 搜索、扫描、索引与持久化 |
-| `MacEverything/CLI/` | 守护进程与 MCP |
-| `tests/`、`MacEverythingUITests/` | 回归与界面测试 |
-| `scripts/` | 构建、打包与检查 |
-| `docs/`、`benchmarks/` | 架构、变更与可复现实验 |
+| `MacEverything/App/` · `MacEverything/Bridge/` | SwiftUI 界面、连接搜索引擎的 Objective-C++ 桥接层 |
+| `MacEverything/Core/` · `MacEverything/CLI/` | 索引引擎、守护进程与 MCP |
+| `tests/` · `MacEverythingUITests/` · `scripts/` | 核心与界面回归、构建、签名和打包 |
+| `docs/` · `benchmarks/` | [项目指南](docs/project-guide.md)、[变更记录](docs/changelog/README.md)、[发布说明](docs/releases/v1.5.52.md)和可复现实验 |
 
-进一步阅读：[项目指南](docs/project-guide.md) · [当前架构](docs/architecture-current.md) · [变更记录](docs/changelog/README.md) · [验证与验收](docs/optimization/validation.md)。欢迎提交 Issue 或 Pull Request；反馈时请附应用版本、macOS 版本、芯片类型、可复现步骤，并移除私人路径与文件内容。
+## 致谢
 
-## 许可证
+感谢 [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) 提供本项目的开发基础，感谢原项目作者及贡献者在搜索引擎、界面和工具集成上的工作。感谢 [Everything](https://www.voidtools.com/) 带来的文件检索与查询语法灵感，也感谢 [LINUX DO](https://linux.do/) 社区的测试与反馈。
 
-基于 [MIT License](LICENSE) 开源。如果它帮你找文件更轻松，欢迎给项目一颗 Star，也欢迎分享使用反馈。
-
-## 🙏 致谢
-
-感谢 [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) 提供二次开发的基础，感谢上游项目与所有贡献者在搜索引擎、界面和工具集成上的工作。
-
-感谢 [Everything](https://www.voidtools.com/) 带来的文件搜索体验与查询语法灵感。
-
-感谢 [linuxdo](https://linux.do/) 社区的交流、分享与反馈，让项目的迭代更高效。
+本项目遵循 [MIT 许可证](LICENSE)。

@@ -1,245 +1,202 @@
-<p align="center">
-  <img src="MacEverything/Assets.xcassets/AppIcon.appiconset/icon_256.png" alt="MacEverything" width="112" />
-</p>
+<div align="center">
 
-<h1 align="center">MacEverything</h1>
-<p align="center"><b>Remember part of a filename? Find the file.</b><br/>Native file search for macOS: names, paths, Chinese initials, and searchable indexes even after you unplug a drive.</p>
-<p align="center"><a href="README.md">中文</a> · <b>English</b></p>
-<p align="center"><a href="https://github.com/zihaveaDream/MacEverything/releases">Download</a> · <a href="#enhancements-in-this-fork">Enhancements</a> · <a href="#search-cheat-sheet">Search examples</a> · <a href="#choose-what-gets-indexed">Index settings</a> · <a href="#search-inside-files">Content search</a> · <a href="#development-and-validation">Development</a></p>
-<p align="center">
-  <img src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple" alt="macOS 14+" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/interface-中文%20%2F%20English-orange" alt="Chinese and English interface" />
-  <img src="https://img.shields.io/badge/MCP-compatible-blueviolet" alt="MCP Compatible" />
-</p>
+# MacEverything
 
-Find a downloaded document, jump to project source, or check which backup drive holds a file. Press **`Option+Space`**, type a fragment, then narrow the results by type, path, date, or size.
+**Search your Mac by filename, path or Chinese initials. Find out which backup drive holds a file even after you unplug it.**
 
-This project is developed from [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything), extending its search engine and query features with persistent drive indexes, improved startup synchronization, and everyday interaction refinements. This README describes the **current source tree**. Check release notes before downloading; published packages may not include every enhancement yet.
+[简体中文](README.md) · English
 
-## Download and find your first file
+[![Version 1.5.52](https://img.shields.io/badge/version-v1.5.52-186658?style=flat-square)](docs/releases/v1.5.52.md)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-30343B?style=flat-square&logo=apple)](#installation)
+[![MIT](https://img.shields.io/badge/License-MIT-46759B?style=flat-square)](LICENSE)
 
-**Requires macOS 14 or later.**
+[Download for Apple Silicon](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-arm64.dmg) · [Download for Intel](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-x86_64.dmg)
 
-1. Open [Releases](https://github.com/zihaveaDream/MacEverything/releases) and choose the DMG for your Mac: `arm64` for Apple Silicon or `x86_64` for Intel. Available release assets are authoritative; build from source if your architecture has no package.
-2. Open the DMG, drag `MacEverything.app` into Applications, and launch that copy.
-3. Follow the app's instructions to grant access in System Settings → Privacy & Security → Full Disk Access. Initial scanning time depends on file count, indexed folders, and storage.
-4. Press `Option+Space` and try `readme`, `*.pdf`, or part of a filename.
+[Highlights](#highlights) · [Screenshots](#screenshots) · [Features](#features) · [Search syntax](#search-cheat-sheet) · [HTTP & MCP](#local-http-api-and-mcp) · [Development](#development-and-validation) · [Acknowledgements](#acknowledgements)
 
-`Option+Space` shows or hides the window. Use `Cmd+,` to change the global shortcut. The gear beside the search field and the menu bar icon both open Settings. Under General you can enable launch at login or hide the Dock icon. To start in the background, use `open -a MacEverything --args --minimized`. After granting disk access, click **Check again**. If access is still restricted, quit and reopen the app. Updating an ad-hoc signed build may require adding the new app copy again. [Permission detection notes](docs/changelog/153-permission-and-database-explanations.md)
+</div>
 
-## Enhancements in this fork
+## Highlights
 
-| Enhancement | What it means for you |
+| When you need to… | How MacEverything helps |
 | --- | --- |
-| **Separate external drive indexes** | Each identifiable external volume has a separate index. Search all databases, your Mac, or one volume. Volume IDs distinguish drives with identical names. |
-| **Search after unplugging** | Saved names and paths remain searchable. Locate the right drive first, then reconnect to open the file. Offline results do not mean the file is readable now. |
-| **Local cache first at startup** | The app publishes the searchable local cache before loading external databases, catching up with changes, and building acceleration indexes in the background. |
-| **More efficient startup sync** | Duplicate directory rescans are merged, startup changes use bounded batch writes, and repeated Chinese initial conversions are cached. |
-| **Database management** | Remove disconnected external databases that are not syncing. This removes saved indexes only, leaving drive files intact; mounted drives must be ejected first. |
-| **Ignore installation image volumes** | Mounted DMG/ISO and other temporary image volumes no longer create separate databases. Image files remain searchable locally; older image databases can be cleaned up manually. |
-| **Configurable recent changes** | Start with recent changes or an empty list. Set a separate recent-record limit of **100–10,000**, loaded in pages as you scroll. |
-| **Better result interaction** | Quick type filters, path filtering, multiple selection, Quick Look, drag and drop, adjustable columns, and zoom; failed file actions provide feedback. |
-| **Input and query reliability** | Refined Chinese IME composition, stale query cancellation, shared history across windows, pagination after deletion, and complex filter combinations. |
-| **Clearer status** | Recent records are distinguished from search matches, with explanations for offline databases and current-process permission checks. |
+| Find the backup drive that holds a file | Search every saved volume at once or pick one from the database selector. Offline matches show the drive name and last known path. Volume IDs keep identically named drives separate. |
+| Get back to work after a restart | A saved local index becomes searchable while external indexes load and changes sync in the background. Version 1.5.52 shows when the app is restoring the cache and speeds up change-log recovery on large indexes. |
+| Keep two searches open | Each tab keeps its query, results and selection. The title follows the query. Preview the selected file beside the list with `Option+P`. |
+| Reuse a frequent search | Save an extension or path filter as a named macro, or recall an earlier query from the history button. For Chinese filenames, `hyjy` can find “会议纪要” when pinyin initials are enabled. |
 
-These changes build on upstream file search, content indexing, query syntax, HTTP API, and MCP support. Implementation and regression notes: [persistent drive indexes](docs/changelog/150-persistent-volume-indexes.md), [cache and synchronization](docs/changelog/156-instant-cache-sync-database-management.md), and [installation images](docs/changelog/157-ignore-disk-images-align-database-picker.md).
+## Screenshots
 
-## See the features
+These windows show v1.5.52 in Simplified Chinese. The demo index contains copies of project source files and documentation in a temporary folder. Settings use a separate profile with the defaults.
 
-These are **actual v1.5.51 windows in the Chinese interface**, showing settings and built-in help. They contain no private file listings or synthetic search results. The app also supports English, following the preferred macOS language.
+### Filename search
 
-### Make search fit your habits
+Searching for `search ext:swift` returns nine matches from 206 demo records. Click a screenshot to see it at full size.
 
-In Settings → Search & Results, choose recent changes or an empty list for a blank query. Recent changes default to 100 entries and file searches to 10,000 results. You can set each limit independently from 100 to 10,000. Search as you type is on by default. Turn it off to submit with Return. The same settings control Chinese initial search, path search acceleration, and default matching options. Turning off path acceleration can reduce memory use.
+<p align="center"><a href="assets/screenshots/search-window.png"><img src="assets/screenshots/search-window.png" width="880" alt="Swift filename results for SearchInput, SearchOptions and related files, with their paths, extensions and sizes"></a></p>
 
-<p align="center"><img src="assets/screenshots/search-settings.jpg" alt="Search settings showing recent-record limits, Chinese initial search, path acceleration, Enter behavior, and matching options" width="760" /></p>
+### Settings and syntax help
 
-### Start with a word; add conditions when needed
+| Search & Results · recent changes, Return behavior and matching modes | Search Syntax Help · Boolean expressions, wildcards and RE2 |
+| :---: | :---: |
+| [<img src="assets/screenshots/search-options.png" width="430" alt="Search and results settings">](assets/screenshots/search-options.png) | [<img src="assets/screenshots/syntax-guide.png" width="430" alt="Built-in search syntax guide">](assets/screenshots/syntax-guide.png) |
 
-Press `Cmd+?` for examples of Boolean operators, wildcards, extensions, and size filters. The Help menu and search settings also include a separate regular expression reference.
+## Installation
 
-<p align="center"><img src="assets/screenshots/query-help.jpg" alt="Built-in query help with AND, OR, NOT, glob, regex, extension, and size examples" width="650" /></p>
+1. Download the DMG for your chip. In **About This Mac**, an Apple M-series chip uses the Apple Silicon build and an Intel processor uses the Intel build. Both require **macOS 14 or later**.
+2. Open the DMG, drag **MacEverything** to **Applications**, and launch that copy. If prompted, grant access in **System Settings → Privacy & Security → Full Disk Access**. Click **Check again** in the app. If access is still restricted, quit and reopen it. After updating an ad-hoc signed build, you may need to add the updated app copy again.
+3. Press **`Option+Space`** to show or hide search. Try `readme` or `*.pdf`. For a folder outside the default index, add it under **Settings → Index Scope** and rebuild the index.
 
-## Less work between searching and opening
+The gear beside the search field and the menu bar icon open Settings. `Cmd+,` changes the global shortcut. Under **General**, you can turn on launch at login or hide the Dock icon. To launch in the background, use `open -a MacEverything --args --minimized`. The interface supports English and Simplified Chinese. [Release notes](docs/releases/v1.5.52.md)
 
-- **Names and paths together.** Ordinary words match filenames and full paths. Space-separated terms use AND. Combine a directory fragment with a filename fragment.
-- **Chinese initials.** When enabled, try `hyjy` for names such as “会议纪要” (meeting minutes). Chinese and English fragments also work directly.
-- **Input and history.** The app highlights query syntax and matching text in results. Press Tab to accept a suggestion from history or a query keyword. Click the clock to reuse an earlier search. In Search & Results you can turn off history, clear it, or change the limit from its default of 200 entries to any value from 0 to 5,000.
-- **Matching options.** The `.*`, `Aa`, `W`, and `FN` buttons toggle regex, case sensitivity, whole-word matching, and whole-filename matching. Their shortcuts are `Cmd+R`, `Cmd+I`, `Cmd+B`, and `Cmd+U`, respectively.
-- **Refine results.** Choose files, folders, apps, documents, images, code, or archives, then narrow by a path fragment. Settings can reset the quick filter to All when a new query has no matches. `Cmd+F` filters the current results by filename. In content results, it also checks the matching snippets.
-- **Keep several searches open.** `Cmd+N` opens an independent search window. `Cmd+T` opens a tab and `Cmd+W` closes the current tab. Select tabs with `Cmd+1…9` or cycle with `Ctrl+Tab` / `Ctrl+Shift+Tab`. Drag tabs to reorder them, or right-click one to close the others or those to its right.
+## Features
 
-### Work with search results
+### Drives and indexing
 
-| In the filename results list | Action |
+- **Choose a database.** Search all databases, This Mac or one volume. After ejecting a drive you can still find and copy saved names and paths. Reconnect the same volume to open, preview or edit files. If its name or mount point changes, the index updates the paths on reconnect.
+- **Manage saved drives.** Manage Databases shows the volume ID, mount location, item count and connection state. You can delete the index of a disconnected volume once syncing has finished. The files on the drive stay intact. Mounted disk images such as DMGs and ISOs are skipped. Saved indexes live in `~/Library/Application Support/com.maceverything.app/`.
+- **Set the scope.** The local defaults include Applications, standard user folders and iCloud Drive where available. Add roots, exclude directories or filename patterns such as `*.tmp`, and choose whether to index hidden items, system files and application bundle contents. Rebuild after changing scope or exclusions with `Cmd+Shift+R`. Index Scope can also restore the defaults.
+- **Monitor changes.** Choose real-time monitoring or manual refresh, and toggle automatic maintenance in General. The search window shows progress, indexed items, index memory use and query time. **Index File Info** shows per-index disk usage, item counts and local index and log paths.
+- **Reconnect and recover.** You can index a specific folder on an external volume. On reconnect, the app uses filesystem events to catch up, batches repeated rescans and keeps saved entries if a scan is interrupted. When upgrading from an older combined index, it backs up the old files and preserves volume records with unknown IDs in an offline legacy database. [Volume indexes and migration](docs/changelog/150-persistent-volume-indexes.md)
+
+### Search and multitasking
+
+- Type part of a name or path. A space joins terms with AND. Narrow results with a path fragment or the Files, Folders, Apps, Documents, Images, Code and Archives filters. You can reset the type filter automatically if a new search finds nothing. `Cmd+F` filters current results by name and, for content searches, by snippet.
+- **Search & Results** controls search-as-you-type or Return to submit, pinyin initials, path search acceleration and default match modes. For an empty query, show recent changes or an empty list. The recent list defaults to 100 items and file searches to 10,000. Each limit is independently adjustable from 100 to 10,000. Scroll to load more results.
+- The `.*`, `Aa`, `W` and `FN` buttons select regex, case sensitivity, whole words and whole filenames. Their shortcuts are `Cmd+R`, `Cmd+I`, `Cmd+B` and `Cmd+U`. Press `Cmd+?` for query syntax or open the regex reference from Help.
+- The search field highlights query syntax, and the list highlights matching text. Press `Tab` to accept a suggestion from history or built-in keywords. Click the clock to reuse a query. History is shared across windows and can be disabled, cleared or limited to 0–5,000 entries (default 200).
+- `Cmd+N` opens a separate window. `Cmd+T` opens a tab, `Cmd+W` closes it, and `Cmd+1…9` or `Ctrl+Tab` / `Ctrl+Shift+Tab` switches tabs. Drag tabs to reorder them or right-click to close other tabs or those to the right.
+
+### Result actions
+
+| Action | In the filename results list |
 | --- | --- |
-| Select and open | Move with `↑` / `↓`. Double-click or press Return in the list to open. `Cmd+click` toggles individual selections and `Shift+click` selects a range. The bottom bar shows the selection count and combined file size. |
-| Locate or preview | `Cmd+double-click` reveals the item in Finder. Content results also support `Cmd+click` to reveal. Space opens Quick Look. `Option+P` toggles an in-window preview that follows the selection. |
-| Copy or drag | `Cmd+C` copies the selected files. `Cmd+Shift+C` copies their full paths. The context menu can also copy filenames or open the containing directory in Finder or Terminal. Drag a file to another app to use it there. |
-| Rename or trash | `F2` renames a single file. `Cmd+Delete` moves selected items to the Trash. When searching as you type, you can also set Return in the search field to rename a selected file. |
+| Open and select | Use the arrow keys to move and Return or double-click to open. `Cmd+click` toggles individual items and `Shift+click` selects a range. The bottom bar shows the count and combined file size. |
+| Locate and preview | `Cmd+double-click` reveals the item in Finder. In content results you can also use `Cmd+click`. Space toggles Quick Look, and `Option+P` toggles the in-window preview. |
+| Copy and move | `Cmd+C` copies files and `Cmd+Shift+C` copies full paths. The context menu can copy filenames or open the containing folder in Finder or Terminal. Drag a file to another app. |
+| Rename and trash | `F2` renames a single item. `Cmd+Delete` moves selected files to the Trash. In search-as-you-type mode, Return in the search field can also rename the selected file. |
+| Arrange columns | Sort by relevance, name, extension, path, size or modification date. Right-click a header to choose columns, including created date, accessed date and file type. Drag headers to reorder or dividers to resize. Double-click a divider to fit. |
 
-Results are ranked by relevance by default. Click the name, extension, path, size, or modified date header to change the sort order. Right-click a header to choose visible columns, including creation date, access date, and file type. Drag headers to reorder columns after Name. Drag a divider to resize, or double-click it to fit. Appearance controls the accent color and row density. Use `Cmd++` / `Cmd+-` to zoom and `Cmd+0` to reset.
+**Appearance** controls the accent color, result density and zoom. Use `Cmd++` / `Cmd+-` to zoom and `Cmd+0` to reset.
+
+### Search inside files
+
+1. The content index starts enabled with an **empty extension list**. In **Settings → Index File Info → Content Settings**, add extensions such as `md` or `cpp` and click **Apply**.
+2. In **Settings → Search Text Content**, choose the maximum file size (default 1 MB). Follow the main index's folders and exclusions, or narrow the scope within indexed local files. This pane can also rebuild or clear the content index.
+3. Choose **This Mac** or **All databases**, then type `infile:TODO`. The entire text after `infile:` is the literal phrase to find. Results can display the matching passage. Toggle snippets in **Search & Results**.
+
+A keyword needs at least three UTF-8 bytes. If autocomplete suggests `content:`, type `infile:` to search file contents. The app shows up to 200 content hits or your configured result limit, whichever is lower. External volumes support filename and path searches.
+
+Here `infile:Quick Look` finds the phrase in three source files and highlights the matching line in each snippet.
+
+<p align="center"><a href="assets/screenshots/content-search.png"><img src="assets/screenshots/content-search.png" width="880" alt="Full-text search for Quick Look with three matching Swift files and highlighted excerpts"></a></p>
 
 ## Search cheat sheet
 
-| Goal | Query |
+| Find or do this | Query |
 | --- | --- |
 | Name or path fragment | `readme` |
 | Both fragments | `project pdf` |
 | PDF files | `*.pdf` |
 | Several source extensions | `ext:swift;h;cpp` |
-| Larger than 1 MB | `size:>1mb` |
-| Between 100 KB and 5 MB | `size:100kb..5mb` |
+| Files larger than 1 MB | `size:>1mb` |
+| Files between 100 KB and 5 MB | `size:100kb..5mb` |
 | Documents modified today | `dm:today doc:` |
-| Swift files modified in the last seven days | `dm:last7days ext:swift` |
-| Folders | `type:folder backup` |
-| Include and exclude paths | `config path:Projects nopath:node_modules` |
-| Direct children of directories matching the path segments `local/bin` | `/local/bin/*` |
-| Exact phrase | `"meeting notes"` |
-| Either term, excluding drafts | `<report \| invoice> !draft` |
-| Case-sensitive complete name | `case:wfn:"Makefile"` |
-| Regex with an extension filter | `regex:"^test_.*" ext:py` |
-| Sort PDFs by size and show the path and size in the app | `ext:pdf sort:size columns:path;size` |
-| TODO in indexed local file contents | `infile:TODO` |
+| Swift files modified in the past seven days | `dm:last7days ext:swift` |
+| Folders matching “backup” | `type:folder backup` |
+| Include one path fragment and exclude another | `config path:Projects nopath:node_modules` |
+| Direct children of directories matching the segments `local/bin` | `/local/bin/*` |
+| Items directly inside a specific folder | `parent:/usr/local` |
+| A phrase with spaces | `"meeting notes"` |
+| Reports or invoices, excluding drafts | `<report \| invoice> !draft` |
+| A case-sensitive whole filename | `case:wfn:"Makefile"` |
+| Python files matching a regex | `regex:"^test_.*" ext:py` |
+| Sort PDFs by size and display the path and size columns | `ext:pdf sort:size columns:path;size` |
+| A literal phrase in indexed local text files | `infile:meeting notes` |
 
-Other filters include `parent:` (full path of the immediate parent), `depth:` (directory depth), `dc:` (created), `da:` (accessed), `len:` (filename length in UTF-8 bytes), `ww:` (whole word), and `nocase:` (case-insensitive). Date filters accept calendar dates and ranges. Size filters include presets such as `size:large`. In wildcards, `*` matches any length and `?` matches one byte, so `report?.txt` matches `report1.txt`. A leading `~/` expands to your home directory. Non-ASCII queries support NFC/NFD normalization.
+Date filters accept calendar dates and ranges. Use `dc:` for creation time and `da:` for access time. Other filters include `depth:`, `len:` (filename length in UTF-8 bytes), `ww:` (whole word), `nocase:` and size presets such as `size:large`. A leading `~/` expands to your home directory. Accented and other non-ASCII input supports NFC/NFD normalization. Use wildcards such as `report?.txt` for `report1.txt` and `reportA.txt`. Regex uses RE2. Quote the regex pattern to add further filters after it.
 
-Built-in type macros include `audio:`, `video:`, `pic:`, `doc:`, `exe:`, and `zip:`. In Settings → Search Macros, add a name such as `mycode` with the expansion `ext:swift;py;go`, then enter `mycode: report` to search those file types for report. Regex search uses RE2. Quote the expression when adding more filters after it. [Query behavior and examples](docs/architecture-current.md#查询行为)
+Built-in type macros include `audio:`, `video:`, `pic:`, `doc:`, `exe:` and `zip:`. To make a shortcut for your own file types, open **Settings → Search Macros**, name it `mycode` and set its expansion to `ext:swift;py;go`. Then type `mycode: report` to look for “report” in those types. [Query details](docs/architecture-current.md#查询行为)
 
-## Choose what gets indexed
+## Local HTTP API and MCP
 
-The local index starts with the Applications folders and the Desktop, Downloads, Documents, Pictures, Movies, Music, Public, and iCloud Drive folders that exist on your Mac. If you keep projects elsewhere, add their folders in Settings → Index Scope and rebuild the index.
+The desktop app serves HTTP on `127.0.0.1:19860` by default. In **Settings → General → HTTP API**, you can switch it off or change the port (1024–65535).
 
-- **Scope and exclusions.** Add multiple roots, choose whether to include hidden items, system files, and application bundle contents, and exclude folders or name patterns such as `node_modules` and `*.tmp`. After changing scope or exclusions, click **Rebuild Index Now** or press `Cmd+Shift+R`. Index Scope can also restore the defaults.
-- **Refresh and maintenance.** Choose live filesystem monitoring or manual refresh. General settings control automatic index maintenance. The search window shows cache loading, scanning, syncing, or live status, along with the indexed item count, memory use, and query time.
-- **Index File Info.** Inspect disk usage and record counts for local, external-volume, and content indexes. For the local and content indexes you can also see the paths to the index files and write-ahead logs (WAL).
-
-## Search inside files
-
-1. On first use, **content indexing is enabled and the extension list is empty**. Open Settings → Index File Info → Content Settings, add the extensions you want (for example `md` and `cpp`), and click **Apply** to build the index.
-2. In Settings → Search Text Content, set the maximum file size (default 1 MB). Use the main index's folders and exclusions, or narrow the scope within indexed local files. You can also rebuild or clear the content index here. Incremental indexing skips unchanged files.
-3. Select **This Mac** or **All databases**, then type `infile:TODO`. Everything after the prefix is the text to find. For example, `infile:meeting notes` searches for those two words together. Results can show highlighted snippets, which you can toggle in Search & Results.
-
-If autocomplete suggests `content:`, type `infile:` to enter content search. A content query needs at least three UTF-8 bytes (one common Chinese character is enough). The app displays up to the smaller of the configured result limit and 200. External volumes support filename and path search only.
-
-## External drives: locate first, reconnect second
-
-The database selector searches all databases, the local Mac, or one volume. Manage Databases shows each volume's ID, last mount location, connection state, and item count (files and folders). Volumes use their UUID when available. After unplugging a volume, you can search and copy its saved names and paths. Reconnect the original drive to open, preview, or change files. On reconnect, the app prioritizes incremental sync.
-
-Databases live under `~/Library/Application Support/com.maceverything.app/`. Use Manage Databases to remove unwanted offline indexes. Mounted installation images are ignored; older image databases are retained until you remove them.
-
-## Connect AI tools and scripts
-
-### MCP
-
-The built-in [Model Context Protocol](https://modelcontextprotocol.io/) server supports configuring clients such as Claude Code, Cursor, and Claude Desktop through the application menu.
-
-| Tool | Purpose |
-| --- | --- |
-| `search_files` | Search names and paths |
-| `search_content` | Search indexed local file contents |
-| `recent_files` | Get recently modified records |
-| `index_status` | Inspect index status and statistics |
-
-Clients launch `MacEverythingMCP` over stdio. It connects to the running local HTTP service. The configuration created by the app uses the default port. If you change the HTTP port, set matching `args` in the client configuration, for example `["--port", "19861"]`.
-
-### Local HTTP API
-
-The desktop app enables HTTP on the local loopback address at port `19860` by default. Use Settings → General → HTTP API to disable it or choose a port from 1024 to 65535. These examples use the default port.
-
-```bash
-curl 'http://localhost:19860/api/search?q=readme&limit=10'
-curl 'http://localhost:19860/api/search/content?q=TODO'
-curl 'http://localhost:19860/api/recent?limit=20'
-curl 'http://localhost:19860/api/databases'
-curl 'http://localhost:19860/api/status'
+```sh
+curl 'http://127.0.0.1:19860/api/search?q=readme&limit=10'
+curl 'http://127.0.0.1:19860/api/search/content?q=TODO'
 ```
 
-Get an ID from `/api/databases`, then use `database=<id>` to scope file searches or recent records. File results include `databaseID`, `databaseName`, and `online`. Both search endpoints and recent records accept `limit`, with a default of 100 and a maximum of 10,000.
-
-| Service and index management | Endpoints |
+| Endpoint | Purpose |
 | --- | --- |
-| Check service health or local index memory usage | `GET /api/health`, `GET /api/memory` |
-| Read or update indexed extensions and maximum file size | `GET /api/content/config`, `POST /api/content/config` |
-| Rebuild the file index or the content index | `POST /api/index/rebuild`, `POST /api/content/rebuild` |
+| `GET /api/search` | Search names and paths with `q`. |
+| `GET /api/search/content` | Search indexed local file text with `q`. |
+| `GET /api/recent` | List recently modified items. |
+| `GET /api/databases` | List databases, IDs and connection state. |
+| `GET /api/status` | Read index and synchronization status. |
+| `GET /api/health` | Check the service. |
+| `GET /api/memory` | Inspect local index memory use. |
+| `GET /api/content/config` | Read content extensions and the file size limit. |
+| `POST /api/content/config` | Update content indexing settings. |
+| `POST /api/index/rebuild` | Request a file index rebuild. |
+| `POST /api/content/rebuild` | Request a content index rebuild. |
 
-Indexing and search run locally. Connected AI clients determine how they handle returned data. [Full HTTP parameters and responses (Chinese)](docs/architecture-current.md#http-接口与错误)
+Both searches and recent records accept `limit` (default 100, maximum 10,000). For file searches or recent records, use `database=<id>` to select one database. File results include `databaseID`, `databaseName` and `online`. [HTTP request and response details](docs/architecture-current.md#http-接口与错误)
 
-## Performance with reproducible evidence
+**MCP.** Enable Claude Code, Cursor or Claude Desktop in the app's **MCP Integration** menu. The client starts `MacEverythingMCP` over stdio and it connects to the local HTTP service. Its four tools are `search_files`, `search_content`, `recent_files` and `index_status`. If you changed the HTTP port, set the same port in the client's `args`, for example `["--port", "19861"]`. Indexing runs on your Mac. The connected client determines how it processes the results.
 
-The engine combines name/path Trigram indexes, extension indexes, SoA layouts, and SIMD. FSEvents tracks changes; snapshots and a WAL preserve indexes. Startup publishes cached records before background synchronization. Actual latency depends on file count, query selectivity, permissions, storage, and cache state.
+## Performance
 
-The [2026-09-08 startup experiment](benchmarks/bench_local_startup.md) used a separate fixture of **20,000 files and 1,000 directories**, alternating three runs before and after optimization:
+The startup benchmark used **20,000 files and 1,000 directories**, warm filesystem caches and three alternating runs per version of the engine. The times below are medians from Core startup through synchronization and completion of the search indexes.
 
-| Metric (median of three runs) | Before | After |
+| Scenario | Before optimization | After optimization |
 | --- | ---: | ---: |
-| Old-cache repair: sync and acceleration indexes complete | 1,790.834 ms | 330.463 ms |
-| Unchanged restart: sync and acceleration indexes complete | 354.522 ms | 64.485 ms |
+| Repairing an older cache | 1,790.834 ms | 330.463 ms |
+| Restarting with unchanged files | 354.522 ms | 64.485 ms |
 
-This is a Core working-tree comparison with warm file caches. It excludes window creation, is not an upstream release comparison, and does not predict full-disk scanning times. The benchmark document includes reproduction steps, all samples, and correctness checks. More historical data: [search benchmarks](docs/benchmark/README.md) and [string search report](docs/string_search_benchmark_report.md).
+The benchmark measures background index work on this dataset. Time to open the app window, run the first full-disk scan or return an interactive query is a separate measurement. [Benchmark setup, raw samples and reproduction steps](benchmarks/bench_local_startup.md)
 
 ## Development and validation
 
-Builds require macOS 14+, full Xcode 15+, RE2, and Abseil. The release script checks the architecture and minimum macOS version of the app, MCP executable, and bundled libraries. Set `RE2_DEPENDENCY_ROOT` to use an existing compatible prefix. The script can also build pinned dependencies from source with CMake.
+Build on macOS 14+ with full Xcode 15+ and CMake. The release script can build pinned RE2 and Abseil dependencies from source. To reuse prebuilt compatible libraries, set `RE2_DEPENDENCY_ROOT`. Packaging checks the architecture and minimum system version of the app, MCP executable and bundled libraries.
 
-```bash
+```sh
 git clone https://github.com/zihaveaDream/MacEverything.git
 cd MacEverything
 brew install cmake
-
-# Build one architecture, or pass both arm64 and x86_64
 scripts/build-release-dmgs.sh arm64
-# On Intel: scripts/build-release-dmgs.sh x86_64
+# Intel target: scripts/build-release-dmgs.sh x86_64
 ```
 
-Packages are saved in `artifacts/` and include the libraries the app needs. Pushing a version tag starts GitHub Actions. Both architectures are tested and built before the two DMGs are attached to the same Release. The workflow uses release notes matching the tag when available. [v1.5.52 release notes (Chinese)](docs/releases/v1.5.52.md)
+The script uses `xcodebuild` and `scripts/create-dmg.sh` and writes DMGs to `artifacts/`. For a pushed `v*` tag, GitHub Actions tests and builds each architecture before publishing both packages. It reads the matching `docs/releases/<tag>.md` when available.
 
-For local development, prepare the native Homebrew dependencies before running the `make` commands below.
+To run the native developer checks, first prepare dependencies for your Mac's architecture.
 
-```bash
+```sh
 brew install re2 abseil
 scripts/prepare-re2-deps.sh third_party/re2
+make test-fast       # Core fast suite, bridge, Swift, search interactions and resources
+make test-slow       # Scan, filesystem events and end-to-end checks
+make test-all        # Complete Core suite
+make test-portable   # Portable checks, also supported on Linux
 ```
 
-The headless daemon can serve searches and the HTTP API independently. Use `--root` to choose the scan directory (default `/`), `--port` for the listening port, and `--cache-dir` and `--log-dir` for storage. This example uses a different port from the desktop app's default.
+The standalone daemon serves the HTTP API without a search window. Its options include `--root` (default `/`), `--port`, `--cache-dir` and `--log-dir`.
 
-```bash
+```sh
 make daemon
 ./maceverything-daemon --port 19861 --root "$HOME/Documents"
 ```
 
-Validation commands:
-
-```bash
-make test-fast       # Native fast tests, bridge, Swift, and resources
-make test-slow       # Slower scan, event, and end-to-end checks
-make test-all        # All core tests
-make test-portable   # Portable logic checks; also supports Linux
-```
-
-Core coverage includes queries, content search, persistence recovery, volume isolation, offline restarts, event synchronization, and cancellation. Swift checks cover input, history, pagination, and permission probing. Real FSEvents, physical drives, and GUI behavior still require macOS validation.
-
 | Directory | Contents |
 | --- | --- |
-| `MacEverything/App/` | SwiftUI interface, settings, windows, file actions |
-| `MacEverything/Bridge/` | Objective-C++ interoperability |
-| `MacEverything/Core/` | C++20 search, scanning, indexing, persistence |
-| `MacEverything/CLI/` | Daemon and MCP |
-| `tests/`, `MacEverythingUITests/` | Regression and UI tests |
-| `scripts/` | Builds, packaging, and checks |
-| `docs/`, `benchmarks/` | Architecture, changes, reproducible experiments |
+| `MacEverything/App/` · `MacEverything/Bridge/` | SwiftUI app and Objective-C++ bridge to the engine |
+| `MacEverything/Core/` · `MacEverything/CLI/` | C++ search and indexing engine, daemon and MCP executable |
+| `tests/` · `MacEverythingUITests/` | Core, Swift and UI regression tests |
+| `scripts/` · `docs/` · `benchmarks/` | Build tools, architecture notes and reproducible benchmarks |
 
-Further reading: [project guide](docs/project-guide.md), [current architecture](docs/architecture-current.md), [changelog](docs/changelog/README.md), and [validation](docs/optimization/validation.md). Issues and pull requests are welcome. Include the app version, macOS version, chip type, and reproduction steps; remove private paths and file contents.
+[Project guide](docs/project-guide.md) · [Current architecture](docs/architecture-current.md) · [Changelog](docs/changelog/README.md) · [License](LICENSE)
 
-## License
+## Acknowledgements
 
-Released under the [MIT License](LICENSE). If MacEverything makes files easier to find, consider starring the project or sharing your feedback.
-
-## 🙏 Acknowledgements
-
-Thank you to [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) for the foundation of this fork, and to upstream projects and all contributors for their work on the search engine, interface, and tool integrations.
-
-Thank you to [Everything](https://www.voidtools.com/) for inspiring the file search experience and query syntax.
-
-Thank you to the [linuxdo](https://linux.do/) community for discussions, sharing, and feedback that make project iteration more efficient.
+Thanks to [ying-zhang/MacEverything](https://github.com/ying-zhang/MacEverything) for the code this project builds on, to [Everything](https://www.voidtools.com/) for inspiring the search interface and query syntax, and to the [linuxdo community](https://linux.do/) for discussions and feedback.
