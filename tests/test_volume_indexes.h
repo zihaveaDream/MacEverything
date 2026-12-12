@@ -70,6 +70,17 @@ static void runVolumeIndexTests() {
         fs::remove_all(diskA + "/folder");
         check(waitFor([&] { return engineA->query("remove.txt").empty(); }),
               "Directory deletion removes cached descendants incrementally");
+        const auto replacing = diskA + "/replace-tree";
+        fs::create_directory(replacing);
+        { std::ofstream(replacing + "/former-child.txt") << "previous"; }
+        check(waitFor([&] { return engineA->indexForPath(replacing + "/former-child.txt") != UINT32_MAX; }),
+              "External volume observes nested file before replacement");
+        fs::remove_all(replacing);
+        { std::ofstream(replacing) << "same name, now a file"; }
+        check(waitFor([&] {
+            return engineA->getRecord(engineA->indexForPath(replacing)).type == 1 &&
+                   engineA->indexForPath(replacing + "/former-child.txt") == UINT32_MAX;
+        }), "Replacing a directory with a regular file retires its entire subtree");
 
         renamed = fs::canonical(base).string() + "/RenamedDisk";
         fs::rename(diskA, renamed);

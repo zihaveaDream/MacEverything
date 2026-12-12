@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cstdint>
 #include <shared_mutex>
@@ -57,7 +58,7 @@ public:
 
     // --- Configuration ---
 
-    /// Set allowed file extensions (lowercase, without dot). Empty = index all text files.
+    /// Set allowed file extensions (lowercase, without dot). Empty disables indexing.
     void setExtensions(const std::vector<std::string>& exts);
 
     /// Set maximum file size to index (bytes). Default 1MB.
@@ -127,6 +128,14 @@ public:
                                        uint32_t contextChars = 80);
 
 private:
+    friend class ServiceEngine;
+    friend class ContentIndexPersistence;
+    friend class SearchEngine;
+    friend struct ContentReadEpoch;
+    void remapFileIndicesUnlocked(const std::unordered_map<uint32_t, uint32_t>& remap);
+    uint64_t settingsGeneration_ = 0;
+    uint64_t remapGeneration_ = 0;
+
     // Inverted index: trigram → sorted list of fileIndices
     std::unordered_map<Trigram, std::vector<uint32_t>> invertedIndex_;
 
@@ -146,6 +155,7 @@ private:
     // Returns empty string if binary or unreadable.
     static std::string readFileIfText(const std::string& path, uint64_t maxSize);
 
-    // Internal: compute a simple hash of content
-    static uint64_t hashContent(const std::string& content);
+    // Work directly on the content reader's initialized bytes.
+    static uint64_t hashContent(std::string_view content);
+    static std::vector<Trigram> extractTrigramsFromView(std::string_view text);
 };

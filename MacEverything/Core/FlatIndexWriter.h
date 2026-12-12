@@ -80,22 +80,6 @@ private:
     };
     static_assert(sizeof(Header) == 64, "Header must be 64 bytes");
 
-    /// Write a StringPool section: bufferSize(4) + buffer + entryCount(4) + entries
-    static bool writeStringPoolSection(FILE* f, const StringPool& pool,
-                                       uint32_t& outSize, uint32_t& outCRC);
-
-    /// Read a StringPool section from buffer
-    static bool readStringPoolSection(const uint8_t* data, size_t len, StringPool& pool);
-
-    /// Write raw array section
-    template<typename T>
-    static bool writeArraySection(FILE* f, const std::vector<T>& vec,
-                                  uint32_t& outSize, uint32_t& outCRC);
-
-    /// Write metadata key-value pairs section
-    static bool writeMetadataSection(FILE* f, const IndexMetadata& meta,
-                                     uint32_t& outSize, uint32_t& outCRC);
-
     /// Read metadata key-value pairs from buffer
     static bool readMetadataSection(const uint8_t* data, size_t len, IndexMetadata& meta);
 };

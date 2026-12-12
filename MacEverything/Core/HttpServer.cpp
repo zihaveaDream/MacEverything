@@ -431,24 +431,17 @@ std::string HttpServer::handleSearch(
     json << "{\"results\":[";
     bool first = true;
     size_t resultCount = 0;
-    if (sources.size() == 1) {
-        // Keep per-engine timing intact for existing clients and benchmarks.
-        const auto& source = sources.front();
-        auto indices = source.engine->query(keyword, limit, useTrigram, timing);
-        source.engine->forEachRecordWithPath(indices, [&](uint32_t, const FileRecord& record, const std::string&) {
-            if (!first) json << ',';
-            first = false;
-            appendDatabaseFile(json, record, source.id, source.name, source.online);
-            ++resultCount;
-        });
-    } else {
-        auto results = queryIndexDatabases(sources, keyword, limit, 0, false, useTrigram);
-        for (const auto& result : results) {
-            if (!first) json << ',';
-            first = false;
-            appendDatabaseFile(json, result.record, result.databaseID, result.databaseName, result.online);
-        }
-        resultCount = results.size();
+    // Preserve the engine's timing for a single source. Serialize owned
+    // records after releasing its reader lock, including in the local scope.
+    auto results = DatabaseQueryReader::run(sources, keyword, limit, 0, false, useTrigram,
+                                            sources.size() == 1 ? &timing : nullptr);
+    for (const auto& result : results) {
+        if (!first) json << ',';
+        first = false;
+        appendDatabaseFile(json, result.record, result.databaseID, result.databaseName, result.online);
+    }
+    resultCount = results.size();
+    if (sources.size() != 1) {
         timing.searchPath = "multi-database";
         timing.resultCount = static_cast<uint32_t>(resultCount);
         for (const auto& source : sources) if (source.engine)

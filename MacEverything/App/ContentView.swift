@@ -21,6 +21,7 @@ private struct EmbeddedPreviewPanel: NSViewRepresentable {
 struct ContentView: View {
     @ObservedObject var viewModel: SearchViewModel
     let isSelected: Bool
+    @State private var needsIndexRefresh = false
     @StateObject private var columnLayout = ResultColumnLayout()
     @ObservedObject private var service: SearchServiceModel
     @ObservedObject private var searchOptions = SearchOptions.shared
@@ -209,7 +210,7 @@ struct ContentView: View {
                         Text("·")
                             .foregroundColor(.secondary)
                         if viewModel.resultLimitReached {
-                            Text(L10n.tr("Result limit reached (%d)", viewModel.isContentSearch ? min(settings.snapshot.maxResults, 200) : settings.snapshot.maxResults))
+                            Text(L10n.tr("Result limit reached (%d)", viewModel.isContentSearch ? min(settings.maxResults, 200) : settings.maxResults))
                                 .foregroundColor(.secondary)
                                 .accessibilityIdentifier("matchCount")
                         } else {
@@ -283,7 +284,7 @@ struct ContentView: View {
                 }
             } else if viewModel.awaitingSubmission {
                 searchStateMessage(L10n.tr("Press Return to search"), symbol: "return")
-            } else if viewModel.isSearching {
+            } else if viewModel.showsSearchProgress {
                 VStack(spacing: 12) {
                     Spacer()
                     ProgressView().controlSize(.large)
@@ -366,6 +367,8 @@ struct ContentView: View {
                                     })
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
+                                    .disabled(viewModel.isSearching)
+                                    .allowsHitTesting(!viewModel.isSearching)
                             }
                         }
                     }
@@ -482,6 +485,8 @@ struct ContentView: View {
                                             .frame(width: contentWidth, alignment: .leading)
                                             .padding(.vertical, 2)
                                             .id(item.id)
+                                            .disabled(viewModel.isSearching)
+                                            .allowsHitTesting(!viewModel.isSearching)
                                     }
                                     if viewModel.hasMoreResults {
                                         HStack {
@@ -527,7 +532,7 @@ struct ContentView: View {
                         Text(viewModel.showingRecent
                              ? L10n.tr("Recent changes: showing %d of %d items", viewModel.displayItems.count, viewModel.recentItemCount)
                              : (viewModel.resultLimitReached
-                                ? L10n.tr("Result %d, total results limited to %d; add search terms.", viewModel.displayItems.count, Int(settings.snapshot.maxResults))
+                                ? L10n.tr("Result %d, total results limited to %d; add search terms.", viewModel.displayItems.count, Int(settings.maxResults))
                                 : L10n.tr("Showing %d of %d results", viewModel.displayItems.count, viewModel.totalMatches)))
                             .font(.callout)
                             .foregroundColor(.secondary)
@@ -554,6 +559,10 @@ struct ContentView: View {
             resultListFocused = false
             isSearchFieldFocused = isSelected
             if isSelected {
+                if needsIndexRefresh {
+                    needsIndexRefresh = false
+                    viewModel.refreshForServiceUpdate()
+                }
                 updateSearchWindowTitle()
             } else {
                 showHistoryPopover = false
@@ -567,7 +576,8 @@ struct ContentView: View {
             viewModel.clearContentResults()
         }
         .onReceive(NotificationCenter.default.publisher(for: .searchServiceDidRefresh)) { _ in
-            viewModel.refreshForServiceUpdate()
+            if isSelected { viewModel.refreshForServiceUpdate() }
+            else if !needsIndexRefresh { needsIndexRefresh = true }
         }
         .onChange(of: settings.recentItemsLimit) {
             viewModel.onRecentDisplaySettingsChanged()
@@ -604,7 +614,7 @@ struct ContentView: View {
             viewModel.toggleFindbar()
         }
         .onReceive(NotificationCenter.default.publisher(for: .copySelectedPath)) { _ in
-            guard isSelected, hostWindow?.isKeyWindow == true else { return }
+            guard isSelected, hostWindow?.isKeyWindow == true, !viewModel.isSearching else { return }
             let paths = viewModel.selectedItemsInDisplayOrder().map(\.fullPath)
             guard !paths.isEmpty else { return }
             NSPasteboard.general.clearContents()
@@ -613,6 +623,7 @@ struct ContentView: View {
     }
 
     private var previewURL: URL? {
+        guard !viewModel.isSearching else { return nil }
         if viewModel.isContentSearch { return viewModel.selectedContentItem.map { URL(fileURLWithPath: $0.filePath) } }
         guard let id = viewModel.selectedItemID,
               let item = viewModel.displayItems.first(where: { $0.id == id }),

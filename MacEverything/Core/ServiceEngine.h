@@ -12,6 +12,7 @@
 #include <atomic>
 #include <shared_mutex>
 #include <set>
+#include <semaphore>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -96,12 +97,14 @@ public:
     HttpServer::AdminCallbacks adminCallbacks;
 
 private:
+    struct Configuration;
     // ── Internal methods (ServiceEngine.cpp) ──
     void setEngine(std::shared_ptr<SearchEngine> engine);
     void setPersistence(std::shared_ptr<IndexPersistence> persistence);
     void setContentPersistence(std::shared_ptr<ContentIndexPersistence> persistence);
     void backgroundSyncEngine(std::shared_ptr<SearchEngine> engine,
                               std::shared_ptr<IndexPersistence> persistence,
+                              std::shared_ptr<const Configuration> settings,
                               uint64_t lastEventId,
                               std::chrono::steady_clock::time_point incrementalStart,
                               std::chrono::steady_clock::time_point indexLoadDone);
@@ -110,6 +113,10 @@ private:
     // Runs as a single background block tracked by backgroundGroup_.
     void runPhase2Completion();
     IndexMetadata buildMetadata();
+    void commitStartup(const std::shared_ptr<IndexPersistence>& store,
+                       const std::shared_ptr<const Configuration>& scanned, uint64_t cursor, bool replay);
+    bool pruneOutsideScanRoots(const std::shared_ptr<SearchEngine>& engine,
+                               const std::shared_ptr<IndexPersistence>& store);
     void rememberRetryPaths(const std::vector<std::string>& paths);
     std::vector<std::string> retryPaths();
 
@@ -129,19 +136,32 @@ private:
     // ── Content methods (ServiceEngine+Content.cpp) ──
     void startContentIndexing();
     void setupContentPersistence();
+    void refreshContentFile(const std::string& path, const std::shared_ptr<SearchEngine>& engine,
+                            const std::shared_ptr<ContentIndex>& index, uint64_t generation);
     void updateContentForPath(const std::string& fullPath, bool removed,
                               std::shared_ptr<SearchEngine> engine);
 
     // ── Static helpers ──
-    static bool isInsideAppBundle(const std::string& path);
     static bool pathEndsWithApp(const std::string& path);
     std::vector<std::string> effectiveScanRoots() const;
     ScanConfig scanConfig() const;
     bool isPathAllowedByConfig(const std::string& path, bool forContent) const;
-    std::string configSignature() const;
 
-    // ── Config ──
-    ServiceConfig config_;
+    // Freeze matching rules with the configuration that produced them.
+    struct Configuration : ServiceConfig {
+        explicit Configuration(const ServiceConfig&);
+        std::vector<std::string> roots, contentScope;
+        std::vector<std::string> exclusions, contentExclusions;
+        std::vector<std::string> allowedSystem, allowedContentSystem;
+        bool allows(const std::string& path, bool content) const;
+        std::string signature() const;
+    };
+    std::shared_ptr<const Configuration> config_;
+    // A cursor is valid only for the scope that finished reconciliation.
+    std::shared_ptr<const Configuration> reconciledConfig_;
+    std::shared_ptr<const Configuration> configuration() const {
+        return std::atomic_load_explicit(&config_, std::memory_order_acquire);
+    }
 
     // ── Core objects ──
     std::shared_ptr<SearchEngine> engine_;
@@ -175,7 +195,10 @@ private:
     std::atomic<bool> isSyncing_{false};
     std::atomic<bool> cancelContentIndexing_{false};
     std::atomic<uint64_t> contentIndexGeneration_{0};
-    dispatch_semaphore_t contentIndexingSemaphore_;
+    std::counting_semaphore<2> contentReadSlots_{2};
+    std::recursive_mutex contentCommitMutex_;
+    std::set<std::string> pendingContentPaths_;
+    bool contentWorkerRunning_ = false;
 
     std::mutex retryPathsMutex_;
     std::set<std::string> pendingRetryPaths_;

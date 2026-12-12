@@ -77,11 +77,11 @@ bool ContentIndexWAL::appendAdd(uint32_t fileIndex, uint64_t contentHash,
     entryCount_++;
     dirty_.store(true, std::memory_order_relaxed);
 
-    fflush(file_);
+    if (fflush(file_) != 0) return false;
     unflushedCount_++;
 
     if (syncInterval_ > 0 && unflushedCount_ >= syncInterval_) {
-        fsync(fileno(file_));
+        if (fsync(fileno(file_)) != 0) return false;
         unflushedCount_ = 0;
     }
 
@@ -111,11 +111,11 @@ bool ContentIndexWAL::appendRemove(uint32_t fileIndex) {
     entryCount_++;
     dirty_.store(true, std::memory_order_relaxed);
 
-    fflush(file_);
+    if (fflush(file_) != 0) return false;
     unflushedCount_++;
 
     if (syncInterval_ > 0 && unflushedCount_ >= syncInterval_) {
-        fsync(fileno(file_));
+        if (fsync(fileno(file_)) != 0) return false;
         unflushedCount_ = 0;
     }
 
@@ -262,6 +262,13 @@ bool ContentIndexPersistence::load() {
 
     // 2. Replay WAL entries
     auto entries = ContentIndexWAL::readAll(walPath_);
+    // A failed/interrupting compaction can leave a newer segment.
+    recovering_ = access((walPath_ + ".new").c_str(), F_OK) == 0;
+    if (recovering_) {
+        auto later = ContentIndexWAL::readAll(walPath_ + ".new");
+        entries.insert(entries.end(), std::make_move_iterator(later.begin()),
+                       std::make_move_iterator(later.end()));
+    }
     if (!entries.empty()) {
         LOG_INFO("ContentIndexPersistence", "Replaying " << entries.size() << " content WAL entries");
         for (auto& entry : entries) {
@@ -283,7 +290,7 @@ bool ContentIndexPersistence::load() {
 
 void ContentIndexPersistence::attachWAL() {
     wal_ = std::make_shared<ContentIndexWAL>();
-    if (wal_->open(walPath_)) {
+    if (wal_->open(recovering_ ? walPath_ + ".new" : walPath_)) {
         LOG_INFO("ContentIndexPersistence", "Content WAL attached at " << walPath_);
     } else {
         LOG_ERROR("ContentIndexPersistence", "Failed to open content WAL at " << walPath_);
@@ -292,10 +299,15 @@ void ContentIndexPersistence::attachWAL() {
 }
 
 void ContentIndexPersistence::compact(bool force) {
+    std::lock_guard serialization(compactMutex_);
+    uint64_t remap;
+    {
+        std::shared_lock lock(index_->mutex_);
+        remap = index_->remapGeneration_;
+    }
     // Multi-tier skip logic:
     //   - No WAL → skip.
-    //   - force=true: skip only if WAL file is header-only (no entries at all,
-    //     including stale entries from a previous session that weren't compacted).
+    //   - force=true: skip only a clean, header-only WAL with no pending remap.
     //     This ensures exit compaction flushes replayed-but-uncompacted WAL data.
     //   - Otherwise: skip if not dirty or below threshold.
     static constexpr size_t kWALHeaderSize = 2 * sizeof(uint32_t); // magic + version
@@ -305,9 +317,10 @@ void ContentIndexPersistence::compact(bool force) {
             LOG_INFO("ContentIndexPersistence", "Skipping compaction — no WAL");
             return;
         }
-        if (force) {
-            // Only skip if WAL file is truly empty (header-only, no stale entries)
-            if (wal_->currentSize() <= kWALHeaderSize) {
+        if (force || recovering_ || dirtyWithoutLog_) {
+            // A remap changes every posting even when it adds no WAL entries.
+            if (!recovering_ && !dirtyWithoutLog_ && remap == persistedRemap_ &&
+                wal_->currentSize() <= kWALHeaderSize) {
                 LOG_INFO("ContentIndexPersistence", "Skipping compaction — WAL is empty");
                 return;
             }
@@ -324,6 +337,17 @@ void ContentIndexPersistence::compact(bool force) {
         }
     }
 
+    // After a failed switch, retire both segments only after the new
+    // snapshot is durable. Hold writes back for this uncommon retry.
+    if (recovering_) {
+        std::lock_guard lock(walMutex_);
+        if (!index_->saveToFile(basePath_)) return;
+        if (rename((walPath_ + ".new").c_str(), walPath_.c_str()) != 0) return;
+        wal_->updatePath(walPath_);
+        recovering_ = false;
+        // The next ordinary rotation drops the replayed segment as well.
+    }
+
     // 1. Open a fresh WAL before detaching old one (gap-free swap)
     auto newWal = std::make_shared<ContentIndexWAL>();
     std::string newWalPath = walPath_ + ".new";
@@ -338,6 +362,7 @@ void ContentIndexPersistence::compact(bool force) {
         std::lock_guard<std::mutex> lock(walMutex_);
         oldWal = wal_;
         wal_ = newWal;
+        dirtyWithoutLog_ = false;
     }
 
     // 3. Write new base file (crash-safety: C-1 fix — write before removing old WAL)
@@ -349,6 +374,7 @@ void ContentIndexPersistence::compact(bool force) {
     } else {
         LOG_ERROR("ContentIndexPersistence", "Failed to write content base index"
                   << " — keeping old WAL for recovery");
+        recovering_ = true;
         // Keep old WAL alive for crash recovery; close without deleting
         if (oldWal) {
             oldWal->close();
@@ -364,11 +390,13 @@ void ContentIndexPersistence::compact(bool force) {
     //    closeAndDelete() on oldWal, so there's no risk of unlinking the
     //    new WAL's file.
     if (rename(newWalPath.c_str(), walPath_.c_str()) != 0) {
+        recovering_ = true;
         LOG_ERROR("ContentIndexPersistence", "Failed to rename WAL: " << newWalPath
                   << " -> " << walPath_ << " (errno=" << errno << ": " << strerror(errno) << ")");
     } else {
         std::lock_guard<std::mutex> lock(walMutex_);
         if (wal_) wal_->updatePath(walPath_);
+        persistedRemap_ = remap;
     }
 
     // 5. Close old WAL (just close fd — rename already replaced the directory entry)
@@ -379,12 +407,16 @@ void ContentIndexPersistence::compact(bool force) {
 
 void ContentIndexPersistence::startAutoCompaction(double /*intervalSec*/) {
     stopAutoCompactionAndWait();
+    std::lock_guard lock(queueMutex_);
+    alive_ = std::make_shared<std::atomic<bool>>(true);
     compactionQueue_ = dispatch_queue_create(
         "com.maceverything.content.compaction", DISPATCH_QUEUE_SERIAL);
     LOG_INFO("ContentIndexPersistence", "Auto-compaction started (event-driven)");
 }
 
 void ContentIndexPersistence::stopAutoCompactionAndWait() {
+    std::lock_guard lock(queueMutex_);
+    alive_->store(false, std::memory_order_release);
     if (compactionQueue_) {
         // Drain any pending work
         dispatch_sync(compactionQueue_, ^{});
@@ -395,6 +427,7 @@ void ContentIndexPersistence::stopAutoCompactionAndWait() {
 }
 
 void ContentIndexPersistence::scheduleCompaction() {
+    std::lock_guard lock(queueMutex_);
     if (!compactionQueue_) return;
 
     // Only schedule if not already pending
@@ -420,9 +453,8 @@ void ContentIndexPersistence::walAppendAdd(uint32_t fileIndex, uint64_t contentH
                                             const std::vector<Trigram>& trigrams, time_t lastModTime) {
     {
         std::lock_guard<std::mutex> lock(walMutex_);
-        if (wal_) {
-            wal_->appendAdd(fileIndex, contentHash, trigrams, lastModTime);
-        }
+        if (wal_ && !wal_->appendAdd(fileIndex, contentHash, trigrams, lastModTime))
+            dirtyWithoutLog_ = true;
     }
     scheduleCompaction();
 }
@@ -430,9 +462,7 @@ void ContentIndexPersistence::walAppendAdd(uint32_t fileIndex, uint64_t contentH
 void ContentIndexPersistence::walAppendRemove(uint32_t fileIndex) {
     {
         std::lock_guard<std::mutex> lock(walMutex_);
-        if (wal_) {
-            wal_->appendRemove(fileIndex);
-        }
+        if (wal_ && !wal_->appendRemove(fileIndex)) dirtyWithoutLog_ = true;
     }
     scheduleCompaction();
 }

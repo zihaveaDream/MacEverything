@@ -130,6 +130,17 @@ static bool isAsciiAlphaNumericQuery(const std::string& s) {
     return hasAlpha;
 }
 
+// Pending v6 snapshots have no pinyin pool. Include all logical branches,
+// including a negated term, and use the same matching rules as evalTerm.
+static bool needsPendingInitials(const QueryNode& node) {
+    if (node.type == QueryNodeType::TERM)
+        return node.mode == MatchMode::SUBSTRING && !node.caseSensitive &&
+               !(node.nameOnly && node.useNameKind) && isAsciiAlphaNumericQuery(node.textLower);
+    for (const auto& child : node.children)
+        if (needsPendingInitials(*child)) return true;
+    return false;
+}
+
 /// Pre-compiled regex cache, keyed by QueryNode pointer.
 /// Uses RE2 for guaranteed linear-time matching (no backtracking).
 using RegexCache = std::unordered_map<const QueryNode*, std::unique_ptr<re2::RE2>>;
@@ -736,11 +747,12 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
         }
     }
 
+    if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
     auto beforeLock = std::chrono::steady_clock::now();
     std::shared_lock lock(mutex_);
     auto afterLock = std::chrono::steady_clock::now();
 
-    if (types_.empty()) return {};
+    if (types_.empty() || genPtr->load(std::memory_order_relaxed) != myGen) return {};
     size_t totalSize = types_.size();
     auto beforeTrigram = afterLock, afterTrigram = afterLock;
 
@@ -756,6 +768,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
     bool nameOk = false;
     bool stage1AllFound = false;
     size_t stage1RawCandCount = 0;
+    size_t candidateLowerBound = 0;
     if (useTrigram && !trigramKey.empty() && trigramKey.size() >= 3 &&
         !nameTrigramIndex_.empty() && !pathTrigramIndex_.empty()) {
         beforeTrigram = std::chrono::steady_clock::now();
@@ -785,16 +798,17 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                 }
                 if (allOk && !intersected.empty()) {
                     anyCovered = true;
-                    unionSortedInto(nameCands, intersected);
+                    nameCands = std::move(intersected);
                     stageTooMany = nameCands.size() > candidateThreshold;
                 }
             } else {
                 bool nameAllFound = false;
-                auto nameOnlyCands = intersectPostingLists(nameTrigramIndex_, trigramKey, nameAllFound);
+                nameCands = intersectPostingLists(nameTrigramIndex_, trigramKey, nameAllFound,
+                                                  totalSize, &candidateLowerBound, &namePool_);
                 if (nameAllFound) {
                     anyCovered = true;
-                    unionSortedInto(nameCands, nameOnlyCands);
-                    stageTooMany = nameCands.size() > candidateThreshold;
+                    stageTooMany = candidateLowerBound > candidateThreshold ||
+                                   nameCands.size() > candidateThreshold;
                 }
             }
         }
@@ -844,16 +858,17 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
     if (trigramKey.size() >= 3 && !nameOk) {
         bool p2 = phase2Pending_.load(std::memory_order_acquire);
         bool idxEmpty = nameTrigramIndex_.empty();
-        LOG_INFO("SearchEngine", "DIAG-TRIGRAM key=\"" << trigramKey
-            << "\" SKIP reason="
+        LOG_INFO("SearchEngine", "DIAG-TRIGRAM SKIP reason="
             << (!useTrigram ? "useTrigram=false" :
                 idxEmpty ? "indexEmpty" :
                 !stage1AllFound ? "allFound=false" :
+                candidateLowerBound > totalSize / 10 ? "densePostings" :
                 stage1RawCandCount > totalSize / 10 ? "tooManyCands" : "unknown")
             << " phase2Pending=" << p2
             << " indexEmpty=" << idxEmpty
             << " indexBuckets=" << nameTrigramIndex_.size()
             << " allFound=" << stage1AllFound
+            << " minCands=" << candidateLowerBound
             << " rawCands=" << stage1RawCandCount
             << " threshold=" << totalSize / 10
             << " totalSize=" << totalSize);
@@ -912,25 +927,32 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
     if (useTrigram && !pathTrigramIndex_.empty()) {
         std::string pathSegKey = bestPathSegTerm(*ast);
         if (pathSegKey.size() >= 3) {
-            auto pt0 = std::chrono::steady_clock::now();
             bool allFound = false;
             auto pathIdxCands = intersectPostingLists(pathTrigramIndex_, pathSegKey, allFound);
-            if (allFound) {
+            if (!allFound && options_.enablePathTrigramIndex && !isPhase2Pending()) {
+                // bestPathSegTerm descends only through required AND nodes.
+                // A missing directory trigram rules out this path constraint,
+                // even when the filename or a pinyin key matched elsewhere.
+                pathOk = true;
+            } else if (allFound) {
                 // Early-exit: if name trigram already succeeded and path index count
                 // is >= nameCands (each path index expands to >=1 record), expansion
                 // cannot produce fewer candidates — skip the expensive expansion.
                 bool skipExpansion = nameOk && pathIdxCands.size() >= nameCands.size();
                 if (!skipExpansion) {
+                    // Each ID has a single parent. Once the disjoint lists
+                    // exceed the existing scan threshold, stop expanding.
+                    pathOk = true;
                     for (uint32_t pi : pathIdxCands) {
                         if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
                         if (pi >= pathIdxToRecords_.size()) continue;
-                        const auto& recIds = pathIdxToRecords_[pi];
-                        pathCands.insert(pathCands.end(), recIds.begin(), recIds.end());
+                        if (!appendUntilThreshold(pathCands, pathIdxToRecords_[pi], totalSize / 4)) {
+                            pathOk = false;
+                            pathCands.clear();
+                            break;
+                        }
                     }
-                    std::sort(pathCands.begin(), pathCands.end());
-                    pathCands.erase(std::unique(pathCands.begin(), pathCands.end()), pathCands.end());
-                    pathOk = pathCands.size() <= totalSize / 4;
-                    if (!pathOk) pathCands.clear();
+                    if (pathOk) sortUnique(pathCands);
                 }
             }
             afterTrigram = std::chrono::steady_clock::now();
@@ -940,7 +962,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
     // Stage 4: Extension index pre-filtering
     std::vector<uint32_t> extCands;
     bool extOk = false;
-    {
+    if (!isPhase2Pending()) {
         auto extValues = extractExtFilterValues(*ast);
         if (!extValues.empty()) {
             // Union posting lists for all requested extensions
@@ -992,6 +1014,27 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
 
     // Extract scoring term from AST (not raw input) — hoisted out of per-record loop
     std::string scoringTerm = extractScoringTerm(*ast);
+    auto beforeUnlock = afterLock;
+    auto releaseColumns = [&] {
+        beforeUnlock = std::chrono::steady_clock::now();
+        lock.unlock();
+    };
+    auto mergeChunks = [&](auto& chunks) {
+        // dispatch_apply has joined all readers. Only copied IDs and scores
+        // are needed for merging, so let queued index updates proceed now.
+        releaseColumns();
+        if (chunks.size() == 1) {
+            merged = std::move(chunks.front());
+            return;
+        }
+        size_t total = 0;
+        for (const auto& chunk : chunks) total += chunk.size();
+        merged.reserve(total);
+        for (const auto& chunk : chunks) {
+            if (genPtr->load(std::memory_order_relaxed) != myGen) return;
+            merged.insert(merged.end(), chunk.begin(), chunk.end());
+        }
+    };
 
     auto beforePhase = std::chrono::steady_clock::now();
 
@@ -1008,7 +1051,9 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
             if (numThreads > 32) numThreads = 32;
             size_t chunkSize = (candidateCount + numThreads - 1) / numThreads;
 
-            __block std::vector<std::vector<Match>> threadResults(numThreads);
+            std::vector<std::vector<Match>> threadResults(numThreads);
+            // Synchronous dispatch joins before the caller-owned slots are destroyed.
+            auto* slots = threadResults.data();
             uint64_t capturedGen = myGen;
             const uint32_t* candidatesData = candidates.data();
             const auto* astPtr = ast.get();
@@ -1034,7 +1079,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                 size_t start = t * chunkSize;
                 size_t end = std::min(start + chunkSize, candidateCount);
                 if (start >= end) return;
-                auto& local = threadResults[t];
+                auto& local = slots[t];
                 std::vector<char> localPathBuf;
                 std::string lowerPathBuf;
                 const auto& regCache = ptcPtr[t];
@@ -1085,9 +1130,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
             });
 
             if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
-            for (auto& v : threadResults) {
-                merged.insert(merged.end(), v.begin(), v.end());
-            }
+            mergeChunks(threadResults);
         } else {
             // Small candidate set — single-threaded with prefetch
             std::string smallLowerPathBuf;
@@ -1153,10 +1196,39 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
         if (totalSize < 10000) numThreads = 1;
 
         size_t chunkSize = (totalSize + numThreads - 1) / numThreads;
-        __block std::vector<std::vector<Match>> threadResults(numThreads);
+        std::vector<std::vector<Match>> threadResults(numThreads);
+        // Synchronous dispatch joins before the caller-owned slots are destroyed.
+        auto* slots = threadResults.data();
 
         uint64_t capturedGen = myGen;
         bool pureFilter = needs.isPureFilter();
+        const bool deriveInitials = options_.enablePinyinInitials && isPhase2Pending() &&
+                                    needsPendingInitials(*ast);
+        // transformSlashTerms emits AND(required parent, name-only term).
+        // Reuse the parent decision across consecutive children. The name
+        // portion of a slash query cannot match pinyin or an ancestor.
+        const QueryNode* term = ast.get();
+        const QueryNode* parentFilter = nullptr;
+        if (ast->type == QueryNodeType::AND && ast->children.size() == 2 &&
+            ast->children.front()->type == QueryNodeType::FILTER &&
+            ast->children.front()->filterName == "__pathseg") {
+            parentFilter = ast->children.front().get();
+            term = ast->children.back().get();
+        }
+        const bool nameOnly = term->nameOnly && term->useNameKind &&
+                              term->nameKind == PathSegmentKind::SUBSTRING;
+        const bool singleTerm = term->type == QueryNodeType::TERM &&
+            term->mode == MatchMode::SUBSTRING && !term->caseSensitive &&
+            (nameOnly || (!parentFilter && !term->nameOnly)) &&
+            !scoringTerm.empty() && scoringTerm.find('/') == std::string::npos && !deriveInitials;
+        const bool checkInitials = singleTerm && !nameOnly && options_.enablePinyinInitials &&
+                                   isAsciiAlphaNumericQuery(scoringTerm);
+        // A standalone filename glob has no scoring term or path predicate.
+        // Use the same compiled matcher as evalTerm and preserve the original
+        // traversal order, constant priority and full-length tie breaker.
+        const auto* nameGlob = ast->type == QueryNodeType::TERM && ast->mode == MatchMode::GLOB &&
+            !ast->caseSensitive && ast->compiledGlob && ast->textLower.find('/') == std::string::npos
+            ? &*ast->compiledGlob : nullptr;
 
         // Capture references for block
         const auto* astPtr = ast.get();
@@ -1183,12 +1255,67 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
             size_t end = std::min(start + chunkSize, totalSize);
             if (start >= end) return;
 
-            auto& local = threadResults[t];
+            auto& local = slots[t];
             std::vector<char> localPathBuf;
             std::string lowerPathBuf;
             const auto& regCache = ptcPtr[t];
 
-            if (pureFilter) {
+            if (nameGlob) {
+                for (size_t i = start; i < end; ++i) {
+                    if ((i & 1023) == 0 && genPtr->load(std::memory_order_relaxed) != capturedGen) return;
+                    if (typesPtr[i] == 0) continue;
+                    const auto id = static_cast<uint32_t>(i);
+                    const auto size = namePool.length(id);
+                    if (compiledGlobMatch(*nameGlob, namePool.data(id), size))
+                        local.push_back({id, 2, static_cast<uint32_t>(pathPool.length(pIndices[id]) + 1 + size)});
+                }
+            } else if (singleTerm) {
+                // A slash-free needle cannot straddle the separator. Match the
+                // name and score it in one pass, and inspect the parent only
+                // after both the name and the pinyin key missed.
+                uint32_t lastParent = UINT32_MAX;
+                bool parentHit = false;
+                const auto* key = sTerm.data();
+                const auto length = sTerm.size();
+                for (size_t i = start; i < end; ++i) {
+                    if ((i & 1023) == 0 && genPtr->load(std::memory_order_relaxed) != capturedGen) return;
+                    if (typesPtr[i] == 0) continue;
+                    const auto id = static_cast<uint32_t>(i);
+                    const auto parent = pIndices[id];
+                    if (parentFilter) {
+                        if (lastParent != parent) {
+                            lastParent = parent;
+                            const auto path = pathPool.view(parent);
+                            lowerPathBuf.assign(path.data(), path.size());
+                            me::simdToLowerAscii(lowerPathBuf.data(), lowerPathBuf.size());
+                            parentHit = pathSegmentsMatch(lowerPathBuf, parentFilter->pathSegments);
+                        }
+                        if (!parentHit) continue;
+                    }
+                    const auto name = namePool.view(id);
+                    const auto pos = me::simdFind(name.data(), name.size(), key, length);
+                    uint8_t priority;
+                    if (pos < name.size()) {
+                        priority = pos ? 2 : (name.size() == length ? 0 : 1);
+                    } else {
+                        if (nameOnly) continue;
+                        const bool initialsHit = checkInitials && pinyinPool.isLive(id) &&
+                            me::simdContains(pinyinPool.data(id), pinyinPool.length(id), key, length);
+                        if (!initialsHit) {
+                            if (lastParent != parent) {
+                                lastParent = parent;
+                                const auto path = pathPool.view(parent);
+                                lowerPathBuf.assign(path.data(), path.size());
+                                me::simdToLowerAscii(lowerPathBuf.data(), lowerPathBuf.size());
+                                parentHit = me::simdContains(lowerPathBuf.data(), lowerPathBuf.size(), key, length);
+                            }
+                            if (!parentHit) continue;
+                        }
+                        priority = 3;
+                    }
+                    local.push_back({id, priority, static_cast<uint32_t>(pathPool.length(parent) + 1 + name.size())});
+                }
+            } else if (pureFilter) {
                 // ── SIMD-batched pure-filter fast path ──
                 size_t idx = start;
 
@@ -1242,6 +1369,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                 }
             } else {
                 // ── Full evaluation path (needs string access) ──
+                std::string initials;
                 for (size_t idx = start; idx < end; idx++) {
                     if ((idx & 4095) == 0 && genPtr->load(std::memory_order_relaxed) != capturedGen) return;
 
@@ -1253,6 +1381,14 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                     if (idx < pinyinPool.entryCount()) {
                         pyd = pinyinPool.data(static_cast<uint32_t>(idx));
                         pyl = pinyinPool.length(static_cast<uint32_t>(idx));
+                    } else if (deriveInitials) {
+                        // ASCII-only filenames never have a pinyin key.
+                        const auto name = origNamePool.view(static_cast<uint32_t>(idx));
+                        if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return c >= 128; })) {
+                            initials = me::mandarinInitialsKey(std::string(name));
+                            pyd = initials.data();
+                            pyl = static_cast<uint16_t>(initials.size());
+                        }
                     }
                     uint32_t pi = pIndices[idx];
                     const char* opd = pathPool.data(pi);
@@ -1291,16 +1427,14 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
         if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
 
         // Merge thread-local results
-        for (auto& v : threadResults) {
-            merged.insert(merged.end(), v.begin(), v.end());
-        }
+        mergeChunks(threadResults);
     }
 
+    if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
     auto afterPhase = std::chrono::steady_clock::now();
 
     // Release lock before sorting
-    auto beforeUnlock = std::chrono::steady_clock::now();
-    lock.unlock();
+    if (lock.owns_lock()) releaseColumns();
 
     // Sort by priority, then path length
     auto beforeSort = std::chrono::steady_clock::now();
@@ -1318,6 +1452,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
         std::sort(merged.begin(), merged.end(), cmp);
     }
     auto afterSort = std::chrono::steady_clock::now();
+    if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
 
     std::vector<uint32_t> result;
     result.reserve(resultCount);
@@ -1358,7 +1493,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
 
     auto ms = static_cast<long long>(timing.totalMs);
     if (ms > 100) {
-        LOG_INFO("SearchEngine", "QueryAdvanced \"" << input << "\" total=" << ms
+        LOG_INFO("SearchEngine", "QueryAdvanced total=" << ms
             << "ms | path=" << timing.searchPath
             << " candidates=" << timing.candidates
             << " results=" << timing.resultCount

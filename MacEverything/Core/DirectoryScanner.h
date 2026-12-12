@@ -8,6 +8,7 @@
 #include <thread>
 #include <atomic>
 #include <string>
+#include <string_view>
 
 struct ScanConfig {
     std::vector<std::string> excludedPaths;
@@ -66,8 +67,11 @@ private:
     std::queue<std::string> workQueue_;
     std::mutex queueMutex_;
     std::condition_variable queueCV_;
-    std::atomic<int> activeTasks_{0};
-    std::atomic<bool> done_{false};
+    // All scheduler state is guarded by queueMutex_. The caller is worker 0.
+    std::vector<std::thread> workers_;
+    size_t activeTasks_ = 0;
+    size_t workerLimit_ = 1;
+    bool stopping_ = false;
     std::atomic<bool> cancelled_{false};
 
     std::unordered_set<InodeKey, InodeKeyHash> visitedDirs_;
@@ -76,6 +80,16 @@ private:
     std::vector<std::string> failedPaths_;
     std::mutex failureMutex_;
     ScanConfig config_;
+    struct NamePattern {
+        std::string text;
+        bool suffix;
+    };
+    std::vector<NamePattern> asciiPatterns_;
+    std::vector<std::string> remainingPatterns_;
+    void preparePatterns();
+    bool excludedName(std::string_view name, bool isDirectory) const;
+
+    void dispatchAvailableLocked();
 
     std::vector<std::vector<FileRecord>> threadResults_;
     Stats stats_;
@@ -85,5 +99,5 @@ private:
     void recordFailure(const std::string& path);
     bool isAllowedDevice(const std::string& path, dev_t device) const;
     bool tryVisitDirectory(dev_t dev, uint64_t ino);
-    bool shouldExclude(const std::string& fullPath, const std::string& name, bool isDirectory) const;
+    bool excludedPath(const std::string& fullPath, bool checkSystem) const;
 };

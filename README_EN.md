@@ -8,11 +8,11 @@
 
 [简体中文](README.md) · English
 
-[![Version 1.5.52](https://img.shields.io/badge/version-v1.5.52-186658?style=flat-square)](docs/releases/v1.5.52.md)
+[![Version 1.5.53](https://img.shields.io/badge/version-v1.5.53-186658?style=flat-square)](docs/releases/v1.5.53.md)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-30343B?style=flat-square&logo=apple)](#installation)
 [![MIT](https://img.shields.io/badge/License-MIT-46759B?style=flat-square)](LICENSE)
 
-[Download for Apple Silicon](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-arm64.dmg) · [Download for Intel](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-x86_64.dmg)
+[Download for Apple Silicon](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.53/MacEverything-arm64.dmg) · [Download for Intel](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.53/MacEverything-x86_64.dmg)
 
 [Highlights](#highlights) · [Screenshots](#screenshots) · [Features](#features) · [Search syntax](#search-cheat-sheet) · [HTTP & MCP](#local-http-api-and-mcp) · [Development](#development-and-validation) · [Acknowledgements](#acknowledgements)
 
@@ -23,7 +23,7 @@
 | When you need to… | How MacEverything helps |
 | --- | --- |
 | Find the backup drive that holds a file | Search every saved volume at once or pick one from the database selector. Offline matches show the drive name and last known path. Volume IDs keep identically named drives separate. |
-| Get back to work after a restart | A saved local index becomes searchable while external indexes load and changes sync in the background. Version 1.5.52 shows when the app is restoring the cache and speeds up change-log recovery on large indexes. |
+| Get back to work after a restart | Search the saved local index while external indexes load and changes sync in the background. In 1.5.53, Chinese initials and extension filters also work while the search indexes are building. |
 | Keep two searches open | Each tab keeps its query, results and selection. The title follows the query. Preview the selected file beside the list with `Option+P`. |
 | Reuse a frequent search | Save an extension or path filter as a named macro, or recall an earlier query from the history button. For Chinese filenames, `hyjy` can find “会议纪要” when pinyin initials are enabled. |
 
@@ -49,7 +49,7 @@ Searching for `search ext:swift` returns nine matches from 206 demo records. Cli
 2. Open the DMG, drag **MacEverything** to **Applications**, and launch that copy. If prompted, grant access in **System Settings → Privacy & Security → Full Disk Access**. Click **Check again** in the app. If access is still restricted, quit and reopen it. After updating an ad-hoc signed build, you may need to add the updated app copy again.
 3. Press **`Option+Space`** to show or hide search. Try `readme` or `*.pdf`. For a folder outside the default index, add it under **Settings → Index Scope** and rebuild the index.
 
-The gear beside the search field and the menu bar icon open Settings. `Cmd+,` changes the global shortcut. Under **General**, you can turn on launch at login or hide the Dock icon. To launch in the background, use `open -a MacEverything --args --minimized`. The interface supports English and Simplified Chinese. [Release notes](docs/releases/v1.5.52.md)
+The gear beside the search field and the menu bar icon open Settings. `Cmd+,` changes the global shortcut. Under **General**, you can turn on launch at login or hide the Dock icon. To launch in the background, use `open -a MacEverything --args --minimized`. The interface supports English and Simplified Chinese. [Release notes](docs/releases/v1.5.53.md)
 
 ## Features
 

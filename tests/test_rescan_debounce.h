@@ -109,6 +109,17 @@ static void runRescanDebounceTests() {
         check(r.size() == 1 && r[0] == "/tmp/a", "minimize: ignores empty paths");
     }
 
+    {
+        const std::vector<std::string> expected{"/a", "/a-", "/a0", "/b"};
+        auto roots = minimizeRescanPaths({"/a//", "/a-", "/a0", "/a/b", "/a/b/c", "/b/", "/a"});
+        check(roots == expected, "minimize: trailing slash and punctuation siblings preserve component boundaries");
+        auto pending = mergeRescanPaths({"/a/b", "/a0/", "/b"}, {"/a//", "/a-/x", "/a-"});
+        check(std::vector<std::string>(pending.begin(), pending.end()) == expected,
+              "merge: minimize across pending and new paths");
+        check(minimizeRescanPaths({"/a/b", "///", "/", "/b"}) == std::vector<std::string>{"/"},
+              "minimize: slash-only roots stay absolute");
+    }
+
     std::cout << "  minimizeRescanPaths: all passed\n\n";
 
     // ── shouldThrottleRescan ──

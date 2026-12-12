@@ -158,6 +158,270 @@ static void runStartupReconciliationRegression(const fs::path& base) {
     }
 }
 
+static void runNarrowedRootRegression(const fs::path& base) {
+    const auto data = base / "scope";
+    const auto keep = data / "Keep";
+    const auto nested = keep / "nested";
+    const auto denied = keep / "denied";
+    const auto removed = data / "Keep-more";
+    const auto offline = data / "offline";
+    for (const auto& dir : {nested, denied, removed, offline}) fs::create_directories(dir);
+    std::ofstream(nested / "in-scope.txt") << "keep";
+    std::ofstream(denied / "unreadable.txt") << "keep";
+    std::ofstream(offline / "disconnected.txt") << "keep";
+    std::ofstream(removed / "out-of-scope.txt") << "remove from index only";
+
+    auto wait = [&](ServiceEngine& service, bool incremental, bool narrow, uint64_t oldCursor = 0) {
+        auto published = dispatch_semaphore_create(0);
+        bool clean = false;
+        bool journaled = false;
+        auto ready = [&](uint32_t, bool) {
+            const auto engine = service.safeEngine();
+            clean = engine->query("out-of-scope.txt").empty() &&
+                    !engine->query("in-scope.txt").empty();
+            if (oldCursor && service.safePersistence()->loadedMetadata().lastEventId == oldCursor) {
+                const auto entries = IndexWAL::readAll((base / "legacy-scope-cache" / "index.wal").string());
+                journaled = std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+                    return entry.op == WALOp::Remove && entry.fullPath == removed / "out-of-scope.txt";
+                });
+            }
+            dispatch_semaphore_signal(published);
+        };
+        if (incremental) service.startIncremental(ready);
+        else service.startFullScan(ready);
+        bool completed = dispatch_semaphore_wait(published,
+            dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) == 0;
+        if (!completed) service.shutdown();
+        dispatch_release(published);
+        if (oldCursor) check(journaled, "Legacy scope cleanup logs removal before advancing the saved cursor");
+        if (narrow) check(clean, incremental
+            ? "Narrowed startup publishes only selected roots before background synchronization"
+            : "Narrowed live rebuild removes old sibling rows before completion");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (completed && service.isSyncing() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        completed &= !service.isSyncing();
+        check(completed, "Scope reconciliation completes within its deadline");
+        return completed;
+    };
+
+    // A progress handler can change the configured scope before the previous
+    // scan commits. Its results must not validate the new scope's cursor.
+    {
+        ServiceConfig wide;
+        wide.cachePath = (base / "scope-changed-during-scan").string();
+        wide.scanRoots = {keep.string(), removed.string()};
+        wide.realtimeMonitoring = wide.automaticMaintenanceEnabled = wide.contentIndexingEnabled = false;
+        {
+            ServiceEngine service(wide);
+            if (!wait(service, false, false)) return;
+            auto narrow = wide;
+            narrow.scanRoots = {keep.string()};
+            service.updateConfig(narrow);
+            std::atomic<bool> changed = false;
+            service.onScanProgress = [&](uint64_t files, uint64_t) {
+                if (files && !changed.exchange(true)) service.updateConfig(wide);
+            };
+            if (!wait(service, false, false)) return;
+            check(changed && service.safePersistence()->loadedMetadata().lastEventId == 0,
+                  "A superseded scope cannot advance a persisted cursor");
+            service.shutdown();
+        }
+        ServiceEngine restored(wide);
+        if (!wait(restored, true, false)) return;
+        check(restored.safeEngine()->query("out-of-scope.txt").size() == 1,
+              "The next launch reconciles roots restored during the previous scan");
+    }
+
+    // Runtime options can change in the cache-ready callback while the
+    // scanner must still use the scope with which the cache was loaded.
+    {
+        ServiceConfig cfg;
+        cfg.cachePath = (base / "runtime-after-publication").string();
+        cfg.scanRoots = {keep.string()};
+        cfg.realtimeMonitoring = cfg.automaticMaintenanceEnabled = cfg.contentIndexingEnabled = false;
+        {
+            ServiceEngine seed(cfg);
+            if (!wait(seed, false, false)) return;
+        }
+        cfg.realtimeMonitoring = true;
+        ServiceEngine restored(cfg);
+        auto done = dispatch_semaphore_create(0);
+        std::atomic<bool> cached = false;
+        restored.onContentIndexComplete = [&](uint32_t) { dispatch_semaphore_signal(done); };
+        restored.startIncremental([&](uint32_t, bool full) {
+            cached = !full;
+            auto runtime = cfg;
+            runtime.realtimeMonitoring = false;
+            runtime.contentIndexingEnabled = true;
+            restored.updateConfig(runtime);
+        });
+        const bool finished = dispatch_semaphore_wait(done,
+            dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) == 0;
+        check(cached && finished && !restored.isMonitoring(),
+              "Runtime services respect the latest settings after initial cache publication");
+        restored.shutdown();
+        dispatch_release(done);
+    }
+
+    // A different process can restart with the *old* roots after the narrowed
+    // cache was published but before background reconciliation saved a cursor.
+    {
+        ServiceConfig wide;
+        wide.cachePath = (base / "before-interruption").string();
+        wide.scanRoots = {keep.string(), removed.string()};
+        wide.realtimeMonitoring = wide.automaticMaintenanceEnabled = wide.contentIndexingEnabled = false;
+        std::string signature;
+        {
+            ServiceEngine original(wide);
+            if (!wait(original, false, false)) return;
+            auto metadata = original.safePersistence()->loadedMetadata();
+            signature = metadata.extra.at("config_signature");
+            check(metadata.lastEventId > 0, "Wide cache starts with a resumable event cursor");
+        }
+        const auto copy = base / "interrupted-scope";
+        fs::create_directories(copy);
+        auto narrow = wide;
+        narrow.scanRoots = {keep.string()};
+        // Deny both checkpoint and snapshot replacement, keeping the WAL
+        // writable. A failed barrier must not record any durable removals.
+        {
+            auto blocked = narrow;
+            const auto dir = base / "blocked-scope";
+            fs::create_directories(dir / "index.v6.tmp");
+            fs::create_directories(dir / "index.v6.checkpoint.tmp");
+            fs::copy_file(fs::path(wide.cachePath) / "index.v6", dir / "index.v6");
+            blocked.cachePath = dir.string();
+            ServiceEngine failed(blocked);
+            if (!wait(failed, true, false)) return;
+            const bool stopped = !failed.isScanning() && !failed.isSyncing();
+            failed.shutdown();
+            auto replay = std::make_shared<SearchEngine>();
+            const auto prefix = (dir / "index").string();
+            IndexPersistence probe(replay, prefix + ".bin", prefix + ".wal", prefix + ".pages",
+                                   prefix + ".ptable", prefix + ".v6");
+            check(stopped && probe.load(signature) > 0 && replay->query("out-of-scope.txt").size() == 1,
+                  "A failed cursor barrier leaves the old journal and searchable rows intact");
+        }
+        ServiceEngine narrowed(narrow);
+        auto published = dispatch_semaphore_create(0);
+        bool needsScan = false;
+        narrowed.startIncremental([&](uint32_t, bool) {
+            // Checkpoints are inode-bound. Link the immutable snapshot and
+            // copy both journals before the callback permits any more work.
+            const fs::path source(wide.cachePath);
+            fs::create_hard_link(source / "index.v6", copy / "index.v6");
+            for (const auto* name : {"index.v6.checkpoint", "index.wal", "index.wal.new"})
+                if (fs::exists(source / name)) fs::copy_file(source / name, copy / name);
+            auto replay = std::make_shared<SearchEngine>();
+            const auto prefix = (copy / "index").string();
+            IndexPersistence probe(replay, prefix + ".bin", prefix + ".wal", prefix + ".pages",
+                                   prefix + ".ptable", prefix + ".v6");
+            needsScan = probe.load(signature) == 0 && probe.loadedMetadata().lastEventId == 0 &&
+                        replay->query("out-of-scope.txt").empty();
+            dispatch_semaphore_signal(published);
+        });
+        const bool completed = dispatch_semaphore_wait(published,
+            dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) == 0;
+        narrowed.shutdown();
+        dispatch_release(published);
+        check(completed && needsScan, "An interrupted narrowing forces the previous roots to reconcile");
+        if (!completed) return;
+        wide.cachePath = copy.string();
+        ServiceEngine restored(wide);
+        if (!wait(restored, true, false)) return;
+        check(restored.safeEngine()->query("out-of-scope.txt").size() == 1,
+              "Reverting roots after interruption restores an unchanged file with no new event");
+    }
+
+    enum class Change { Startup, Live, WithOptions };
+    for (const auto change : {Change::Startup, Change::Live, Change::WithOptions}) {
+        const bool live = change != Change::Startup;
+        ServiceConfig config;
+        config.cachePath = (base / (change == Change::WithOptions ? "options-scope-cache" :
+                            live ? "live-scope-cache" : "startup-scope-cache")).string();
+        config.scanRoots = {data.string()};
+        config.realtimeMonitoring = config.automaticMaintenanceEnabled = false;
+        config.contentIndexingEnabled = change == Change::Live;
+        auto service = std::make_unique<ServiceEngine>(config);
+        const auto content = service->safeContentIndex();
+        if (config.contentIndexingEnabled) content->setExtensions({"txt"});
+        if (!wait(*service, false, false)) return;
+        const auto keepID = service->safeEngine()->indexForPath((nested / "in-scope.txt").string());
+        const auto removeID = service->safeEngine()->indexForPath((removed / "out-of-scope.txt").string());
+        if (config.contentIndexingEnabled) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (content->indexedFileCount() < 4 && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            check(content->isFileIndexed(keepID) && content->isFileIndexed(removeID),
+                  "Both content IDs are present before narrowing");
+        }
+        check(!service->safeEngine()->query("out-of-scope.txt").empty(),
+              "Wide configuration indexes the sibling before the scope change");
+        config.scanRoots = {keep.string() + "/", nested.string(), offline.string()};
+        if (!live) {
+            service.reset();
+            service = std::make_unique<ServiceEngine>(config);
+        } else {
+            if (change == Change::WithOptions) config.enablePathTrigramIndex = false;
+            service->updateConfig(config);
+        }
+        fs::rename(offline, base / "detached");
+        const bool restricted = geteuid() != 0 && chmod(denied.c_str(), 0) == 0;
+        const bool completed = wait(*service, !live, true);
+        if (restricted) chmod(denied.c_str(), 0700);
+        fs::rename(base / "detached", offline);
+        if (!completed) return;
+        const auto engine = service->safeEngine();
+        check(engine->query("out-of-scope.txt").empty() && engine->query("Keep-more").empty(),
+              "Removed sibling and its directory disappear after synchronization");
+        check(engine->query("in-scope.txt").size() == 1 && engine->query("disconnected.txt").size() == 1 &&
+              engine->query("unreadable.txt").size() == 1,
+              "Overlapping roots and retained offline or unreadable subtrees keep their records");
+        if (config.contentIndexingEnabled) {
+            check(content->isFileIndexed(keepID) && !content->isFileIndexed(removeID) &&
+                  engine->indexForPath((nested / "in-scope.txt").string()) == keepID,
+                  "Live scope cleanup invalidates removed content and preserves the selected ID");
+        }
+        if (change == Change::WithOptions) {
+            SearchEngine snapshot;
+            FlatIndexWriter writer(config.cachePath + "/index.v6");
+            check(writer.load(snapshot, nullptr) && snapshot.query("out-of-scope.txt").empty() &&
+                  snapshot.query("in-scope.txt").size() == 1,
+                  "A simultaneous search-option rebuild persists pruning before shutdown");
+        }
+        check(fs::exists(removed / "out-of-scope.txt"), "Narrowing never removes a file from disk");
+        service.reset();
+        ServiceEngine reopened(config);
+        if (!wait(reopened, true, true)) return;
+        check(reopened.safeEngine()->query("out-of-scope.txt").empty(),
+              "Removed sibling stays absent after reopening and replay");
+        if (live) continue;
+
+        // Simulate an older build that already persisted the narrow signature
+        // and a resumable cursor, but kept the wider rows and a parent retry.
+        auto metadata = reopened.safePersistence()->loadedMetadata();
+        check(metadata.lastEventId > 0, "Legacy scope fixture has a valid event cursor");
+        metadata.extra["pending_reconcile_paths"] = std::to_string(data.string().size()) + ":" + data.string();
+        DirectoryScanner wide;
+        wide.scan(data.string());
+        auto records = wide.takeResults();
+        records.push_back({"other-case.txt", (data / "keep").string(), 1, 5, 1});
+        SearchEngine cached;
+        cached.loadRecords(std::move(records));
+        config.cachePath = (base / "legacy-scope-cache").string();
+        fs::create_directories(config.cachePath);
+        FlatIndexWriter writer(config.cachePath + "/index.v6");
+        check(writer.fullRewrite(cached, metadata), "Legacy wider snapshot has the current signature");
+        ServiceEngine legacy(config);
+        if (!wait(legacy, true, true, metadata.lastEventId)) return;
+        check(legacy.safeEngine()->query("other-case.txt").empty() &&
+              legacy.safeEngine()->query("out-of-scope.txt").empty() &&
+              legacy.safePersistence()->loadedMetadata().extra.at("pending_reconcile_paths").empty(),
+              "Original casing and clipped ancestor retries prevent reintroducing stale siblings");
+    }
+}
+
 static void runIncrementalVolumeSafetyTests() {
     std::cout << "\n=== Incremental index safety and scoped reconciliation ===\n";
     const auto base = fs::temp_directory_path() / ("maceverything_incremental_safety_" + std::to_string(getpid()));
@@ -305,5 +569,6 @@ static void runIncrementalVolumeSafetyTests() {
         check(!service.isScanning(), "Shutdown drains/cancels an in-flight scan");
     }
     runStartupReconciliationRegression(base);
+    runNarrowedRootRegression(base);
     fs::remove_all(base);
 }

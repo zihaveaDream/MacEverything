@@ -8,11 +8,11 @@
 
 简体中文 · [English](README_EN.md)
 
-[![版本 1.5.52](https://img.shields.io/badge/version-v1.5.52-186658?style=flat-square)](docs/releases/v1.5.52.md)
+[![版本 1.5.53](https://img.shields.io/badge/version-v1.5.53-186658?style=flat-square)](docs/releases/v1.5.53.md)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-30343B?style=flat-square&logo=apple)](#安装)
 [![MIT](https://img.shields.io/badge/License-MIT-46759B?style=flat-square)](LICENSE)
 
-[下载 Apple Silicon 版](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-arm64.dmg) · [下载 Intel 版](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.52/MacEverything-x86_64.dmg)
+[下载 Apple Silicon 版](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.53/MacEverything-arm64.dmg) · [下载 Intel 版](https://github.com/zihaveaDream/MacEverything/releases/download/v1.5.53/MacEverything-x86_64.dmg)
 
 [核心特点](#核心特点) · [界面截图](#界面截图) · [功能清单](#功能清单) · [搜索速查](#搜索速查) · [脚本与-ai-工具](#脚本与-ai-工具) · [开发与验证](#开发与验证) · [致谢](#致谢)
 
@@ -21,7 +21,7 @@
 ## 核心特点
 
 - **硬盘离线也能查。** 本机和每个可识别的外接卷各有一份索引。搜索结果带有来源磁盘，即使两块备份盘同名，也能确定要接哪一块。重新接上后，应用会核对磁盘身份并追踪变化。
-- **打开窗口就能用已有缓存。** 启动时优先恢复本机索引，外接库和搜索加速索引随后在后台加载。v1.5.52 改进了大索引的变更日志恢复，并在状态栏区分「正在恢复已保存的索引」和实际扫描。
+- **打开窗口就能用已有缓存。** 启动时优先恢复本机索引，外接库和搜索加速索引随后在后台加载。v1.5.53 在加速索引准备期间也支持拼音首字母和扩展名查询。
 - **一个窗口保留多组搜索。** 可以在一个标签查项目源码，在另一个标签搜文档正文。切换标签时，查询词、标题、选中项和列表跟随当前标签。快速输入时，应用会取消旧查询。
 - **从结果直接处理文件。** 按路径或类型缩小结果，再用 `Cmd+F` 二次查找。可以并排预览、多选复制、定位 Finder，也能按工作习惯排列结果列，重启后保留布局。
 
@@ -169,7 +169,7 @@ make daemon
 | `MacEverything/App/` · `MacEverything/Bridge/` | SwiftUI 界面、连接搜索引擎的 Objective-C++ 桥接层 |
 | `MacEverything/Core/` · `MacEverything/CLI/` | 索引引擎、守护进程与 MCP |
 | `tests/` · `MacEverythingUITests/` · `scripts/` | 核心与界面回归、构建、签名和打包 |
-| `docs/` · `benchmarks/` | [项目指南](docs/project-guide.md)、[变更记录](docs/changelog/README.md)、[发布说明](docs/releases/v1.5.52.md)和可复现实验 |
+| `docs/` · `benchmarks/` | [项目指南](docs/project-guide.md)、[变更记录](docs/changelog/README.md)、[发布说明](docs/releases/v1.5.53.md)和可复现实验 |
 
 本项目遵循 [MIT 许可证](LICENSE)。
 

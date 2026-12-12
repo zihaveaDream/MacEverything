@@ -147,6 +147,24 @@ static void runCompiledGlobEvaltermTests() {
         check(compiledGlobMatch(cg2, "", 0), "73.10 empty matches *");
     }
 
+    {
+        SearchEngine engine;
+        std::vector<FileRecord> rows;
+        for (size_t i = 0; i < 12000; ++i) {
+            rows.push_back({std::string(i % 3 ? "项目" : "file") + std::to_string(i) +
+                            (i % 2 ? ".CPP" : ".md"), i % 7 ? "/demo" : "/demo/folder.cpp", 1, 1, 1});
+        }
+        engine.loadRecords(std::move(rows));
+        engine.removeByPath("/demo/file3.CPP");
+        for (const std::string pattern : {"*.cpp", "file*", "*项目*md", "file?.cpp", "*.absent"}) {
+            for (uint32_t limit : {0u, 1u, 100u, 10000u}) {
+                auto generic = engine.query(pattern + " file:", limit, false);
+                check(engine.query(pattern, limit, false) == generic,
+                      "73.11 standalone glob matches generic record order and cutoff " + pattern);
+            }
+        }
+    }
+
     std::cout << "  Part 73 done: " << localPassed << " passed, "
               << localFailed << " failed\n";
 }

@@ -13,10 +13,39 @@ static bool isAllAscii(const std::string& s) {
     return true;
 }
 
+static bool isCJKIdeograph(UniChar ch) {
+    return (ch >= 0x3400 && ch <= 0x4DBF) ||
+           (ch >= 0x4E00 && ch <= 0x9FFF) ||
+           (ch >= 0xF900 && ch <= 0xFAFF);
+}
+
+// These BMP ranges are uncased and always encoded in three UTF-8 bytes.
+// Defer every other non-ASCII sequence (including malformed input) to CF.
+static UniChar readIdeograph(const std::string& s, size_t i) {
+    if (s.size() - i < 3) return 0;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(s.data()) + i;
+    if (bytes[0] < 0xe3 || bytes[0] > 0xef ||
+        (bytes[1] & 0xc0) != 0x80 || (bytes[2] & 0xc0) != 0x80) return 0;
+    UniChar ch = ((bytes[0] & 15) << 12) | ((bytes[1] & 63) << 6) | (bytes[2] & 63);
+    return isCJKIdeograph(ch) ? ch : 0;
+}
+
+static bool asciiAndIdeographs(const std::string& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        // Uppercase I can have a locale-specific mapping in a mixed name.
+        if (!c || c == 'I') return false;
+        if (c < 128) continue;
+        if (!readIdeograph(s, i)) return false;
+        i += 2;
+    }
+    return true;
+}
+
 std::string toLower(const std::string& s) {
     // ASCII fast-path — skip CoreFoundation for pure-ASCII strings
     // (>95% of filenames on typical systems). Uses NEON SIMD on ARM64.
-    if (isAllAscii(s)) {
+    if (isAllAscii(s) || asciiAndIdeographs(s)) {
         std::string result = s;
         simdToLowerAscii(result.data(), result.size());
         return result;
@@ -88,12 +117,6 @@ static bool containsCJKIdeograph(CFStringRef s) {
     return false;
 }
 
-static bool isCJKIdeograph(UniChar ch) {
-    return (ch >= 0x3400 && ch <= 0x4DBF) ||
-           (ch >= 0x4E00 && ch <= 0x9FFF) ||
-           (ch >= 0xF900 && ch <= 0xFAFF);
-}
-
 static bool appendMandarinInitial(UniChar ch, std::string& out) {
     // Filenames reuse a small set of ideographs. Transform each successful
     // BMP character once per worker instead of repeatedly invoking ICU during
@@ -150,6 +173,25 @@ std::string normalizeNFD(const std::string& s) {
 
 std::string mandarinInitialsKey(const std::string& s) {
     if (s.empty() || isAllAscii(s)) return {};
+
+    // Common filenames mix BMP ideographs and ASCII. Avoid allocating a
+    // CFString for each name, but never publish a partially decoded key.
+    std::string key;
+    key.reserve(s.size());
+    size_t pos = 0;
+    while (pos < s.size()) {
+        auto c = static_cast<unsigned char>(s[pos]);
+        if (c < 128) {
+            if (std::isalnum(c)) key.push_back(static_cast<char>(std::tolower(c)));
+            ++pos;
+        } else if (auto ch = readIdeograph(s, pos)) {
+            appendMandarinInitial(ch, key);
+            pos += 3;
+        } else {
+            break;
+        }
+    }
+    if (pos == s.size()) return key;
 
     CFStringRef cfStr = CFStringCreateWithBytes(kCFAllocatorDefault,
         reinterpret_cast<const UInt8*>(s.data()), static_cast<CFIndex>(s.size()),

@@ -1,10 +1,15 @@
 #include "FlatIndexWriter.h"
 #include "Logger.h"
+#include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 
 FlatIndexWriter::FlatIndexWriter(const std::string& path) : path_(path) {}
 
@@ -13,111 +18,45 @@ bool FlatIndexWriter::exists() const {
     return stat(path_.c_str(), &st) == 0 && st.st_size > 0;
 }
 
-// ---------------------------------------------------------------------------
-// StringPool section helpers
-// ---------------------------------------------------------------------------
+namespace {
 
-bool FlatIndexWriter::writeStringPoolSection(FILE* f, const StringPool& pool,
-                                              uint32_t& outSize, uint32_t& outCRC) {
-    long startPos = ftell(f);
-
-    uint32_t bufSize = static_cast<uint32_t>(pool.rawSize());
-    if (fwrite(&bufSize, sizeof(uint32_t), 1, f) != 1) return false;
-    if (bufSize > 0 && fwrite(pool.rawBuffer(), 1, bufSize, f) != bufSize) return false;
-
-    uint32_t entryCount = pool.entryCount();
-    if (fwrite(&entryCount, sizeof(uint32_t), 1, f) != 1) return false;
-    if (entryCount > 0) {
-        size_t entryBytes = entryCount * sizeof(StringPool::Entry);
-        if (fwrite(pool.entries(), 1, entryBytes, f) != entryBytes) return false;
-    }
-
-    long endPos = ftell(f);
-    outSize = static_cast<uint32_t>(endPos - startPos);
-
-    // Compute CRC over what we just wrote
-    std::vector<uint8_t> buf(outSize);
-    fseek(f, startPos, SEEK_SET);
-    if (fread(buf.data(), 1, outSize, f) != outSize) return false;
-    outCRC = IndexWAL::crc32(buf.data(), outSize);
-    fseek(f, endPos, SEEK_SET);
-
-    return true;
-}
-
-bool FlatIndexWriter::readStringPoolSection(const uint8_t* data, size_t len, StringPool& pool) {
-    if (len < 8) return false;  // minimum: bufSize(4) + entryCount(4)
-
-    size_t pos = 0;
-    uint32_t bufSize;
-    memcpy(&bufSize, data + pos, sizeof(uint32_t));
-    pos += sizeof(uint32_t);
-
-    if (pos + bufSize > len) return false;
-    const char* buffer = reinterpret_cast<const char*>(data + pos);
-    pos += bufSize;
-
-    if (pos + sizeof(uint32_t) > len) return false;
-    uint32_t entryCount;
-    memcpy(&entryCount, data + pos, sizeof(uint32_t));
-    pos += sizeof(uint32_t);
-
-    size_t entryBytes = entryCount * sizeof(StringPool::Entry);
-    if (pos + entryBytes > len) return false;
-    const StringPool::Entry* entries = reinterpret_cast<const StringPool::Entry*>(data + pos);
-
-    pool.loadRaw(buffer, bufSize, entries, entryCount);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Array section helpers
-// ---------------------------------------------------------------------------
-
-template<typename T>
-bool FlatIndexWriter::writeArraySection(FILE* f, const std::vector<T>& vec,
-                                         uint32_t& outSize, uint32_t& outCRC) {
-    size_t bytes = vec.size() * sizeof(T);
-    outSize = static_cast<uint32_t>(bytes);
-    if (bytes > 0 && fwrite(vec.data(), 1, bytes, f) != bytes) return false;
-    outCRC = (bytes > 0)
-        ? IndexWAL::crc32(reinterpret_cast<const uint8_t*>(vec.data()), bytes)
-        : IndexWAL::crc32(nullptr, 0);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Metadata section helpers
-// ---------------------------------------------------------------------------
-
-bool FlatIndexWriter::writeMetadataSection(FILE* f, const IndexMetadata& meta,
-                                            uint32_t& outSize, uint32_t& outCRC) {
-    long startPos = ftell(f);
-
-    uint32_t count = static_cast<uint32_t>(meta.extra.size());
-    if (fwrite(&count, sizeof(uint32_t), 1, f) != 1) return false;
-
+// Keep the v6 length prefixes and payloads together so the CRC covers the
+// exact bytes emitted, without switching a non-cached file to read mode.
+bool encodeMetadata(const IndexMetadata& meta, std::string& bytes) {
+    if (meta.extra.size() > UINT32_MAX) return false;
+    auto appendLength = [&](uint32_t n) {
+        bytes.append(reinterpret_cast<const char*>(&n), sizeof(n));
+    };
+    appendLength(static_cast<uint32_t>(meta.extra.size()));
     for (const auto& [key, value] : meta.extra) {
-        uint32_t kLen = static_cast<uint32_t>(key.size());
-        if (fwrite(&kLen, sizeof(uint32_t), 1, f) != 1) return false;
-        if (kLen > 0 && fwrite(key.data(), 1, kLen, f) != kLen) return false;
-
-        uint32_t vLen = static_cast<uint32_t>(value.size());
-        if (fwrite(&vLen, sizeof(uint32_t), 1, f) != 1) return false;
-        if (vLen > 0 && fwrite(value.data(), 1, vLen, f) != vLen) return false;
+        for (const auto* text : {&key, &value}) {
+            if (text->size() > UINT32_MAX || bytes.size() + sizeof(uint32_t) + text->size() > UINT32_MAX)
+                return false;
+            appendLength(static_cast<uint32_t>(text->size()));
+            bytes.append(*text);
+        }
     }
-
-    long endPos = ftell(f);
-    outSize = static_cast<uint32_t>(endPos - startPos);
-
-    std::vector<uint8_t> buf(outSize);
-    fseek(f, startPos, SEEK_SET);
-    if (fread(buf.data(), 1, outSize, f) != outSize) return false;
-    outCRC = IndexWAL::crc32(buf.data(), outSize);
-    fseek(f, endPos, SEEK_SET);
-
     return true;
 }
+
+// Darwin limits each writev to INT_MAX bytes. Split only large snapshots,
+// and fail the whole replacement on a short write.
+bool writeSnapshot(int fd, const std::vector<iovec>& parts) {
+    size_t first = 0;
+    while (first < parts.size()) {
+        size_t end = first, bytes = 0;
+        while (end < parts.size() && parts[end].iov_len <= INT_MAX - bytes)
+            bytes += parts[end++].iov_len;
+        if (end == first) return false;
+        const auto written = writev(fd, parts.data() + first, static_cast<int>(end - first));
+        if (written < 0 && errno == EINTR) continue;
+        if (written != static_cast<ssize_t>(bytes)) return false;
+        first = end;
+    }
+    return true;
+}
+
+} // namespace
 
 bool FlatIndexWriter::readMetadataSection(const uint8_t* data, size_t len, IndexMetadata& meta) {
     if (len < sizeof(uint32_t)) return false;
@@ -156,19 +95,9 @@ bool FlatIndexWriter::readMetadataSection(const uint8_t* data, size_t len, Index
 bool FlatIndexWriter::fullRewrite(SearchEngine& engine, const IndexMetadata& meta) {
     auto snap = engine.snapshotForV6();
 
-    std::string tmpPath = path_ + ".tmp";
-    FILE* f = fopen(tmpPath.c_str(), "w+b");
-    if (!f) {
-        LOG_ERROR("FlatIndexWriter", "Cannot open " << tmpPath << " for writing");
-        return false;
-    }
+    std::string metadata;
+    if (!encodeMetadata(meta, metadata)) return false;
 
-    // Bypass page cache to avoid evicting hot search data
-#ifdef F_NOCACHE
-    fcntl(fileno(f), F_NOCACHE, 1);
-#endif
-
-    // Write placeholder header + section table (will be filled later)
     Header header{};
     memcpy(header.magic, kMagic, 4);
     header.version = kVersion;
@@ -177,156 +106,85 @@ bool FlatIndexWriter::fullRewrite(SearchEngine& engine, const IndexMetadata& met
     header.timestamp = meta.timestamp > 0 ? meta.timestamp : static_cast<int64_t>(time(nullptr));
     header.lastEventId = meta.lastEventId;
     header.sectionCount = kSectionCount;
+    header.headerCRC = IndexWAL::crc32(&header, offsetof(Header, headerCRC));
 
-    if (fwrite(&header, sizeof(Header), 1, f) != 1) {
-        fclose(f); remove(tmpPath.c_str()); return false;
-    }
-
-    // Reserve space for section table
-    SectionEntry sections[kSectionCount] = {};
-    long sectionTablePos = ftell(f);
-    if (fwrite(sections, sizeof(SectionEntry), kSectionCount, f) != kSectionCount) {
-        fclose(f); remove(tmpPath.c_str()); return false;
-    }
-
-    // Helper to fill a section entry
-    auto fillSection = [&](uint32_t idx, uint32_t sectionId, uint64_t offset,
-                           uint32_t byteLen, uint32_t crc) {
-        sections[idx].sectionId = sectionId;
-        sections[idx].reserved = 0;
-        sections[idx].offset = offset;
-        sections[idx].byteLength = byteLen;
-        sections[idx].crc32 = crc;
+    // The snapshot, pool prefixes, metadata and table all outlive writev.
+    // Reference the original columns without allocating a second file image.
+    SectionEntry sections[kSectionCount]{};
+    std::vector<iovec> parts;
+    parts.reserve(2 + kSectionCount + 3 * 3); // header, table and four parts per pool
+    auto append = [&](const void* data, size_t bytes) {
+        auto* p = static_cast<const char*>(data);
+        while (bytes) {
+            const size_t n = std::min(bytes, static_cast<size_t>(INT_MAX));
+            parts.push_back({const_cast<char*>(p), n});
+            p += n;
+            bytes -= n;
+        }
+    };
+    append(&header, sizeof(header));
+    append(sections, sizeof(sections));
+    uint64_t offset = sizeof(header) + sizeof(sections);
+    size_t index = 0;
+    auto column = [&](uint32_t id, const auto& values) {
+        const size_t bytes = values.size() * sizeof(*values.data());
+        if (index >= kSectionCount || bytes > UINT32_MAX) return false;
+        sections[index++] = {id, 0, offset, static_cast<uint32_t>(bytes),
+                             IndexWAL::crc32(values.data(), bytes)};
+        append(values.data(), bytes);
+        offset += bytes;
+        return true;
     };
 
-    bool ok = true;
+    struct PoolLengths { uint32_t bytes, count; };
+    PoolLengths original, lower, paths;
+    auto pool = [&](uint32_t id, const StringPool& strings, PoolLengths& lengths) {
+        const size_t entries = sizeof(StringPool::Entry) * strings.entryCount();
+        const size_t bytes = 2 * sizeof(uint32_t) + strings.rawSize() + entries;
+        if (index >= kSectionCount || bytes > UINT32_MAX) return false;
+        lengths = {static_cast<uint32_t>(strings.rawSize()), strings.entryCount()};
+        uint32_t crc = 0;
+        auto part = [&](const void* data, size_t size) {
+            crc = IndexWAL::extendCRC32(crc, data, size);
+            append(data, size);
+        };
+        part(&lengths.bytes, sizeof(lengths.bytes));
+        part(strings.rawBuffer(), lengths.bytes);
+        part(&lengths.count, sizeof(lengths.count));
+        part(strings.entries(), entries);
+        sections[index++] = {id, 0, offset, static_cast<uint32_t>(bytes), crc};
+        offset += bytes;
+        return true;
+    };
 
-    // Section 1: NAMES_ORIG
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeStringPoolSection(f, snap.origNamePool, size, crc);
-        fillSection(0, kSectionNamesOrig, offset, size, crc);
+    if (!pool(kSectionNamesOrig, snap.origNamePool, original) ||
+        !pool(kSectionNamesLower, snap.namePool, lower) ||
+        !pool(kSectionPathPool, snap.pathPool, paths) ||
+        !column(kSectionPathIndices, snap.pathIndices) ||
+        !column(kSectionTypes, snap.types) ||
+        !column(kSectionSizes, snap.sizes) ||
+        !column(kSectionModTimes, snap.modTimes) ||
+        !column(kSectionInodes, snap.inodes) ||
+        !column(kSectionDevIds, snap.devIds) ||
+        !column(kSectionMetadataKV, metadata) ||
+        !column(kSectionBirthTimes, snap.birthTimes) ||
+        !column(kSectionAccessTimes, snap.accessTimes) || index != kSectionCount) return false;
+
+    const std::string tmpPath = path_ + ".tmp";
+    const int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        LOG_ERROR("FlatIndexWriter", "Cannot open " << tmpPath << " for writing");
+        return false;
     }
-
-    // Section 2: NAMES_LOWER
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeStringPoolSection(f, snap.namePool, size, crc);
-        fillSection(1, kSectionNamesLower, offset, size, crc);
+#ifdef F_NOCACHE
+    fcntl(fd, F_NOCACHE, 1);
+#endif
+    bool durable = writeSnapshot(fd, parts) && fsync(fd) == 0;
+    if (close(fd) != 0) durable = false;
+    if (!durable) {
+        remove(tmpPath.c_str());
+        return false;
     }
-
-    // Section 3: PATH_POOL
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeStringPoolSection(f, snap.pathPool, size, crc);
-        fillSection(2, kSectionPathPool, offset, size, crc);
-    }
-
-    // kSectionLowerPathPool (4) is no longer written — computed on-the-fly
-
-    // Section 4: PATH_INDICES
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.pathIndices, size, crc);
-        fillSection(3, kSectionPathIndices, offset, size, crc);
-    }
-
-    // Section 5: TYPES
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.types, size, crc);
-        fillSection(4, kSectionTypes, offset, size, crc);
-    }
-
-    // Section 6: SIZES
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.sizes, size, crc);
-        fillSection(5, kSectionSizes, offset, size, crc);
-    }
-
-    // Section 7: MOD_TIMES
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.modTimes, size, crc);
-        fillSection(6, kSectionModTimes, offset, size, crc);
-    }
-
-    // Section 8: INODES
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.inodes, size, crc);
-        fillSection(7, kSectionInodes, offset, size, crc);
-    }
-
-    // Section 9: DEV_IDS
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.devIds, size, crc);
-        fillSection(8, kSectionDevIds, offset, size, crc);
-    }
-
-    // Section 10: METADATA_KV
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeMetadataSection(f, meta, size, crc);
-        fillSection(9, kSectionMetadataKV, offset, size, crc);
-    }
-
-    // Section 11: BIRTH_TIMES
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.birthTimes, size, crc);
-        fillSection(10, kSectionBirthTimes, offset, size, crc);
-    }
-
-    // Section 12: ACCESS_TIMES
-    {
-        uint64_t offset = static_cast<uint64_t>(ftell(f));
-        uint32_t size, crc;
-        ok = ok && writeArraySection(f, snap.accessTimes, size, crc);
-        fillSection(11, kSectionAccessTimes, offset, size, crc);
-    }
-
-    if (!ok) {
-        fclose(f); remove(tmpPath.c_str()); return false;
-    }
-
-    // Write section table back
-    fseek(f, sectionTablePos, SEEK_SET);
-    if (fwrite(sections, sizeof(SectionEntry), kSectionCount, f) != kSectionCount) {
-        fclose(f); remove(tmpPath.c_str()); return false;
-    }
-
-    // Compute and write header CRC (over first 60 bytes, excluding headerCRC field)
-    fseek(f, 0, SEEK_SET);
-    uint8_t headerBytes[kHeaderSize];
-    if (fread(headerBytes, 1, kHeaderSize, f) != kHeaderSize) {
-        fclose(f); remove(tmpPath.c_str()); return false;
-    }
-    // headerCRC is at offset 44 (after magic(4)+version(4)+recordCount(4)+liveCount(4)
-    //   +timestamp(8)+lastEventId(8)+sectionCount(4) = 36, then headerCRC at 40)
-    // Actually: 4+4+4+4+8+8+4 = 36, headerCRC at offset 36, reserved at 40
-    uint32_t hdrCRC = IndexWAL::crc32(headerBytes, 36);
-    header.headerCRC = hdrCRC;
-    fseek(f, 0, SEEK_SET);
-    if (fwrite(&header, sizeof(Header), 1, f) != 1) {
-        fclose(f); remove(tmpPath.c_str()); return false;
-    }
-
-    fsync(fileno(f));
-    fclose(f);
 
     if (rename(tmpPath.c_str(), path_.c_str()) != 0) {
         remove(tmpPath.c_str());
@@ -378,7 +236,13 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
     }
 
     // Read section table
-    fseek(f, kHeaderSize, SEEK_SET);
+    struct stat info {};
+    if (header.sectionCount > kSectionCountLegacy || fstat(fileno(f), &info) != 0 ||
+        info.st_size < 0 || fseek(f, kHeaderSize, SEEK_SET) != 0) {
+        fclose(f); return false;
+    }
+    const auto fileSize = static_cast<uint64_t>(info.st_size);
+    const auto dataStart = kHeaderSize + header.sectionCount * sizeof(SectionEntry);
     std::vector<SectionEntry> sections(header.sectionCount);
     if (fread(sections.data(), sizeof(SectionEntry), header.sectionCount, f)
         != header.sectionCount) {
@@ -391,7 +255,13 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
     memset(sectionIdx, 0xFF, sizeof(sectionIdx));
     for (uint32_t i = 0; i < header.sectionCount; i++) {
         uint32_t id = sections[i].sectionId;
-        if (id <= kSectionCountLegacy) sectionIdx[id] = i;
+        const auto& section = sections[i];
+        if (id == 0 || id > kSectionCountLegacy || sectionIdx[id] != UINT32_MAX ||
+            section.offset < dataStart || section.offset > fileSize ||
+            section.byteLength > fileSize - section.offset) {
+            fclose(f); return false;
+        }
+        sectionIdx[id] = i;
     }
 
     // Helper: read a section from file, verify CRC, return raw bytes
@@ -412,6 +282,10 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
         return true;
     };
 
+    // A freshly restored column with capacity == size copies every row on
+    // the first append. Leave at most one reconciliation batch of headroom
+    // in the final allocation, before reading any bytes into it.
+    const auto extra = [](size_t size, size_t cap) { return std::min(size / 64, cap); };
     // Helper: read StringPool section directly into buffer+entries vectors, then move
     auto readStringPoolDirect = [&](uint32_t sectionId, StringPool& pool, const char* name) -> bool {
         if (sectionIdx[sectionId] == 0xFFFFFFFF) {
@@ -419,38 +293,33 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
             return false;
         }
         const auto& entry = sections[sectionIdx[sectionId]];
-        // Read the entire section into a temp buffer for CRC verification
-        std::vector<uint8_t> raw(entry.byteLength);
-        fseek(f, static_cast<long>(entry.offset), SEEK_SET);
-        if (fread(raw.data(), 1, entry.byteLength, f) != entry.byteLength) {
-            LOG_ERROR("FlatIndexWriter", "Failed to read section " << name);
+        if (entry.byteLength < 8 || fseek(f, static_cast<long>(entry.offset), SEEK_SET) != 0)
+            return false;
+        uint32_t crc = 0;
+        auto read = [&](void* data, size_t length) {
+            if (length == 0) return true;
+            if (fread(data, 1, length, f) != length) return false;
+            crc = IndexWAL::extendCRC32(crc, data, length);
+            return true;
+        };
+        uint32_t bytes = 0, count = 0;
+        if (!read(&bytes, sizeof(bytes)) || bytes > entry.byteLength - 8) return false;
+        std::vector<char> buffer;
+        buffer.reserve(bytes + extra(bytes, 128 * 1024));
+        buffer.resize(bytes);
+        if (!read(buffer.data(), bytes) || !read(&count, sizeof(count))) return false;
+        const size_t entryBytes = count * sizeof(StringPool::Entry);
+        if (entryBytes != entry.byteLength - 8 - bytes) return false;
+        std::vector<StringPool::Entry> entries;
+        entries.reserve(count + extra(count, 2048));
+        entries.resize(count);
+        if (!read(entries.data(), entryBytes) || crc != entry.crc32) {
+            LOG_ERROR("FlatIndexWriter", "Failed CRC or incomplete section " << name);
             return false;
         }
-        uint32_t actualCRC = IndexWAL::crc32(raw.data(), raw.size());
-        if (actualCRC != entry.crc32) {
-            LOG_ERROR("FlatIndexWriter", "CRC mismatch for section " << name);
-            return false;
+        for (const auto& e : entries) {
+            if (e.offset > bytes || e.length > bytes - e.offset) return false;
         }
-        // Parse: bufSize(4) + buffer(bufSize) + entryCount(4) + entries
-        size_t pos = 0;
-        if (entry.byteLength < 8) return false;
-        uint32_t bufSize;
-        memcpy(&bufSize, raw.data() + pos, sizeof(uint32_t));
-        pos += sizeof(uint32_t);
-        if (pos + bufSize > entry.byteLength) return false;
-        // Move buffer data into a char vector
-        std::vector<char> buffer(bufSize);
-        if (bufSize > 0) memcpy(buffer.data(), raw.data() + pos, bufSize);
-        pos += bufSize;
-        if (pos + sizeof(uint32_t) > entry.byteLength) return false;
-        uint32_t entryCount;
-        memcpy(&entryCount, raw.data() + pos, sizeof(uint32_t));
-        pos += sizeof(uint32_t);
-        size_t entryBytes = entryCount * sizeof(StringPool::Entry);
-        if (pos + entryBytes > entry.byteLength) return false;
-        std::vector<StringPool::Entry> entries(entryCount);
-        if (entryCount > 0) memcpy(entries.data(), raw.data() + pos, entryBytes);
-        // Move into pool (zero-copy handoff)
         pool.loadRaw(std::move(buffer), std::move(entries));
         return true;
     };
@@ -469,6 +338,7 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
                       << entry.byteLength << " vs expected " << expectedBytes);
             return false;
         }
+        vec.reserve(expectedCount + extra(expectedCount, 2048));
         vec.resize(expectedCount);
         fseek(f, static_cast<long>(entry.offset), SEEK_SET);
         if (fread(vec.data(), 1, expectedBytes, f) != expectedBytes) {
@@ -493,6 +363,9 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
     // No error if missing — new v6 files don't include it.
 
     uint32_t n = origNamePool.entryCount();
+    if (n != header.recordCount || n != namePool.entryCount() || header.liveCount > n) {
+        fclose(f); return false;
+    }
 
     // Read array sections directly into target vectors (in-place CRC)
     std::vector<uint32_t> pathIndices;
@@ -508,6 +381,10 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
     if (!readArrayDirect(kSectionModTimes, modTimes, n, "MOD_TIMES")) { fclose(f); return false; }
     if (!readArrayDirect(kSectionInodes, inodes, n, "INODES")) { fclose(f); return false; }
     if (!readArrayDirect(kSectionDevIds, devIds, n, "DEV_IDS")) { fclose(f); return false; }
+
+    for (auto parent : pathIndices) {
+        if (parent >= pathPool.entryCount()) { fclose(f); return false; }
+    }
 
     // Optional columns: birthTimes and accessTimes (zero-fill if absent from older v6 files)
     std::vector<int64_t> birthTimes;
@@ -527,8 +404,9 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
 
     if (sectionIdx[kSectionMetadataKV] != 0xFFFFFFFF) {
         std::vector<uint8_t> metaRaw;
-        if (readSectionRaw(kSectionMetadataKV, metaRaw)) {
-            readMetadataSection(metaRaw.data(), metaRaw.size(), meta);
+        if (!readSectionRaw(kSectionMetadataKV, metaRaw) ||
+            !readMetadataSection(metaRaw.data(), metaRaw.size(), meta)) {
+            fclose(f); return false;
         }
     }
 

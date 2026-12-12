@@ -93,6 +93,88 @@ static void runDatabaseQueryTests() {
           "unavailable engines do not suppress results from usable databases");
     check(queryIndexDatabases({}, "common", 100).empty(), "empty database catalog returns no results");
 
+    {
+        auto a = std::make_shared<SearchEngine>();
+        auto b = std::make_shared<SearchEngine>();
+        a->loadRecords({{"same0", "/test", 1, 1, 9}, {"same1", "/test", 1, 2, 9},
+                        {"same2", "/test", 1, 3, 7}});
+        b->loadRecords({{"same0", "/test", 1, 4, 9}, {"same1", "/test", 1, 5, 8}});
+        std::vector<IndexDatabaseSource> pair = {
+            {"a", "A", "/", true, false, a}, {"b", "B", "/", false, false, b}};
+        auto tied = queryIndexDatabases(pair, "", 4, 0, true);
+        check(tied.size() == 4 && tied[0].record.size == 2 && tied[1].record.size == 1 &&
+              tied[2].record.size == 4 && tied[3].record.size == 5,
+              "recent ties keep source order then per-source ID order");
+        auto mixed = queryIndexDatabases(pair, "same", 5);
+        check(mixed.size() == 5 && mixed[0].databaseID == "a" && mixed[1].databaseID == "b" &&
+              mixed[2].databaseID == "a" && mixed[3].databaseID == "b" && mixed[4].databaseID == "a",
+              "round robin exhausts shorter source before the final row");
+        std::atomic<uint64_t> token{0};
+        std::vector<DatabaseFileResult> row(1);
+        DatabaseQueryReader stale(pair[0]);
+        stale.ids = {1};
+        stale.destinations = {0};
+        a->removeByPath("/test/same0");
+        a->compactRecords();
+        check(!stale.materialize(row, {&token, 0}),
+              "compaction invalidates IDs before an unrelated file can occupy their slot");
+        DatabaseQueryReader oldCatalog(pair[0]);
+        oldCatalog.ids = {0};
+        oldCatalog.destinations = {0};
+        a->loadRecords({{"replacement", "/test", 1}});
+        check(!oldCatalog.materialize(row, {&token, 0}), "reload invalidates previously selected IDs");
+    }
+
+    // Interleave a deletion after ranking but before copying, three queries
+    // in a row. A retired ID must not cancel the unaffected rows or source.
+    {
+        auto a = std::make_shared<SearchEngine>();
+        auto b = std::make_shared<SearchEngine>();
+        a->loadRecords({{"note0", "/test", 1, 1, 100}, {"note1", "/test", 1, 2, 90},
+                        {"note2", "/test", 1, 3, 80}, {"note3", "/test", 1, 4, 70}});
+        b->loadRecords({{"note5", "/test", 1, 5, 95}, {"note6", "/test", 1, 6, 75}});
+        std::vector<IndexDatabaseSource> pair = {
+            {"a", "A", "/", true, false, a}, {"b", "B", "/", false, false, b}};
+        std::atomic<uint64_t> token{0};
+        std::vector<DatabaseFileResult> results;
+        for (uint32_t retired = 0; retired < 3; ++retired) {
+            std::vector<DatabaseQueryReader> ordinary, recentReaders;
+            for (const auto& db : pair) {
+                auto& query = ordinary.emplace_back(db);
+                query.ids = db.engine->recentIndices(4);
+                auto& latest = recentReaders.emplace_back(db);
+                latest.ids = query.ids;
+                check(latest.readTimes(), "read recent timestamps before a concurrent deletion");
+            }
+            DatabaseQueryReader duringTimes(pair[0]);
+            duringTimes.ids = ordinary.front().ids;
+            a->removeByPath("/test/note" + std::to_string(retired));
+            check(duringTimes.readTimes() && duringTimes.ids.size() == 3 - retired &&
+                  duringTimes.ids.front() == retired + 1 && duringTimes.times.size() == duringTimes.ids.size(),
+                  "recent timestamps skip a retired ID and remain aligned");
+            bool merged = DatabaseQueryReader::merge(ordinary, 3, false, {&token, 0}, results);
+            check(merged && results.size() == 3 && results[0].record.size == retired + 2 &&
+                  results[1].record.size == 5 && !results[1].online &&
+                  results[2].record.size == (retired == 2 ? 6 : retired + 3),
+                  "ordinary deletes retain live rows and backfill from the next source");
+            merged = DatabaseQueryReader::merge(recentReaders, 3, true, {&token, 0}, results);
+            const auto expected = queryIndexDatabases(pair, "", 3, 0, true);
+            check(merged && results.size() == 3 && expected.size() == 3 &&
+                  std::equal(results.begin(), results.end(), expected.begin(), [](const auto& x, const auto& y) {
+                      return x.databaseID == y.databaseID && x.record.size == y.record.size;
+                  }), "recent deletes re-merge live rows by time");
+        }
+        std::vector<DatabaseQueryReader> stale;
+        stale.emplace_back(pair[0]).ids = {3};
+        a->compactRecords();
+        check(!DatabaseQueryReader::merge(stale, 1, false, {&token, 0}, results),
+              "live-row fallback refuses IDs after compaction");
+        std::vector<DatabaseQueryReader> cancelled;
+        cancelled.emplace_back(pair[0]).ids = {0};
+        check(!DatabaseQueryReader::merge(cancelled, 1, false, {&token, 1}, results),
+              "live-row fallback honors cancellation");
+    }
+
     // Exercise the actual HTTP routing and serialization with the same catalog.
     HttpServer server;
     HttpServer::AdminCallbacks callbacks;

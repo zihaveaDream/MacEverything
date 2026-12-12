@@ -177,7 +177,7 @@ public:
                        StringPool&& lowerPathDict);
 
     /// v6 fast-path load: accepts pre-separated SoA columns and StringPools.
-    /// Only builds pathIndex_ (required for mutations). Trigram indices deferred to Phase 2.
+    /// Builds the lookup and reconciliation maps. Trigrams are deferred to Phase 2.
     void loadRecordsV6(StringPool&& origNamePool,
                        StringPool&& namePool,
                        std::vector<uint32_t>&& pathIndices,
@@ -268,7 +268,7 @@ public:
     /// Reduces lock contention compared to calling removeByPath/updateByPath individually.
     void batchMutate(std::vector<MutationOp>&& ops);
 
-    /// Remove all records whose full path starts with the given prefix. Thread-safe.
+    /// Remove an absolute, non-root path and its descendants, ignoring trailing slashes.
     /// Returns the number of records removed.
     uint32_t removeByPathPrefix(const std::string& pathPrefix);
 
@@ -444,6 +444,9 @@ public:
     }
 
 private:
+    friend class ServiceEngine; // Read bounded content candidates directly from the SoA.
+    friend class IndexPersistence;
+    std::unordered_map<uint32_t, uint32_t> compactRecordsWithContent(ContentIndex* content);
     SearchEngineOptions options_;
 
     StringPool origNamePool_;              // contiguous original-case filenames (for v6 persistence)
@@ -475,6 +478,22 @@ private:
     std::unordered_map<Trigram, std::vector<uint32_t>> pathTrigramIndex_; // trigram -> sorted pathIdx
     std::vector<std::vector<uint32_t>> pathIdxToRecords_; // pathIdx -> sorted record indices
 
+    // Sorted directory IDs share the existing direct-child lists. Each run
+    // indexes paths in case-folded order. Appending a path merges equal-size
+    // runs to avoid shifting the entire dictionary for every new directory.
+    friend struct SubtreeRecords;
+    friend struct DatabaseQueryReader;
+    struct SubtreeSelection;
+    std::vector<std::vector<uint32_t>> directoryRuns_;
+    uint32_t mappedRecords_ = 0;
+    uint64_t subtreeGeneration_ = 0;
+    static std::vector<uint32_t> sortedDirectories(const StringPool& paths);
+    void appendDirectory(uint32_t pathIdx);
+    SubtreeSelection selectSubtrees(const std::vector<std::string>& roots, bool exact) const;
+    uint32_t removeSubtree(const std::string& path, bool exact,
+                           std::vector<FileRecord>* replacements = nullptr, bool* more = nullptr);
+    FileRecord recordUnlocked(uint32_t index) const;
+
     // Extension index: extension string -> sorted record indices (files only)
     std::unordered_map<std::string, std::vector<uint32_t>> extensionIndex_;
 
@@ -495,16 +514,33 @@ private:
     void erasePathIndexUnlocked(const std::string& lowerFullPath);
     bool lowerFullPathMatchesRecordUnlocked(uint32_t idx, const std::string& lowerFullPath) const;
     static uint64_t hashLowerFullPath(std::string_view lowerFullPath);
+    static std::string directoryKey(const StringPool& paths, uint32_t parent);
+    uint32_t rebuildPathIndexUnlocked();
     void appendPinyinInitialsForRecordUnlocked(uint32_t idx, const std::string& name);
 
     /// Unlocked variants — caller must hold unique_lock on mutex_.
     bool removeByPathUnlocked(const std::string& fullPath);
     void updateByPathUnlocked(const std::string& fullPath, FileRecord&& updated);
 
-    /// Build trigram index from namePool_ (called inside loadRecords/compactRecords under lock)
-    void buildTrigramIndex();
-    void buildPinyinInitialsPoolFromOrigNames();
-    void buildPinyinInitialsIndex();
+    struct SecondaryIndices {
+        decltype(nameTrigramIndex_) names;
+        StringPool initials;
+        decltype(pinyinInitialsTrigramIndex_) pinyin;
+        decltype(pathTrigramIndex_) paths;
+        decltype(extensionIndex_) extensions;
+        decltype(cjkBigramIndex_) bigrams;
+    };
+    SecondaryIndices buildSecondaryIndices(const std::vector<uint8_t>& types,
+                                           const StringPool& names, const StringPool& originals,
+                                           const StringPool& paths, bool allowParallel) const;
+    void installSecondaryIndices(SecondaryIndices&& indices);
+    struct SecondaryTail {
+        std::string name;
+        std::string original;
+        bool live;
+    };
+    void extendSecondaryIndices(SecondaryIndices& indices, uint32_t first,
+                                const std::vector<SecondaryTail>& rows) const;
     void addPinyinInitialsForRecord(uint32_t idx);
     void removePinyinInitialsForRecord(uint32_t idx);
     /// Add trigrams for a single record to the index
@@ -512,15 +548,11 @@ private:
     /// Remove trigrams for a single record from the index
     void removeTrigramsForRecord(uint32_t idx);
 
-    /// Build extension index from namePool_ (maps extension -> sorted record indices)
-    void buildExtensionIndex();
     /// Add a record to the extension index (sorted insert)
     void addExtensionForRecord(uint32_t idx);
     /// Remove a record from the extension index
     void removeExtensionForRecord(uint32_t idx);
 
-    /// Build path trigram index from pathPool_
-    void buildPathTrigramIndex();
     /// Rebuild pathIdx -> record indices mapping
     void rebuildPathIdxToRecords();
     /// Add a record to pathIdxToRecords_ (sorted insert)
@@ -593,7 +625,8 @@ private:
 
     // Phase 2 two-stage startup: trigram indices built in background
     std::atomic<bool> phase2Pending_{false};
-    uint32_t phase2StartRecordCount_{0};
+    std::mutex phase2BuildMutex_;
+    uint64_t phase2Epoch_ = 0; // protected by mutex_, advanced on every new v6 snapshot
 
     // Per-session query generation for cancellation.
     // Only running queries retain counters. Prune expired session IDs in batches.
@@ -624,7 +657,8 @@ private:
     static std::vector<uint32_t> intersectPostingLists(
         const std::unordered_map<Trigram, std::vector<uint32_t>>& index,
         const std::string& keyword,
-        bool& allFound);
+        bool& allFound, size_t universe = 0, size_t* lowerBound = nullptr,
+        const StringPool* indexedNames = nullptr);
 
     /// Intersect trigrams from multiple literal segments for complex glob pre-filtering.
     static std::vector<uint32_t> intersectPostingListsMulti(

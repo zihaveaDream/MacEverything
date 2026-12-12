@@ -221,5 +221,22 @@ static void runBatchRescanTests() {
         check(res.size() == 1, "edge: replacement record queryable after full prefix removal");
     }
 
+    {
+        SearchEngine engine;
+        engine.loadRecords({{"会议纪要-1.txt", "/notes", 1, 1, 10},
+                            {"会议纪要-2.txt", "/notes/sub", 1, 2, 11},
+                            {"会议纪要-3.txt", "/notes2", 1, 3, 12}});
+        check(engine.removeByPathPrefix("/notes/") == 2, "dense removal includes descendants");
+        engine.addRecord({"会议纪要-4.txt", "/notes", 1, 4, 13});
+        for (auto term : {"hyjy", "会议", "ext:txt", "纪要-"}) {
+            auto ids = engine.query(term, 0);
+            std::sort(ids.begin(), ids.end());
+            check(ids == std::vector<uint32_t>{2, 3},
+                  (std::string("dense pruning retains only live posting IDs for ") + term).c_str());
+        }
+        check(engine.removeByPathPrefix("/notes") == 1 && engine.liveRecordCount() == 1,
+              "directory mapping remains current after dense pruning and append");
+    }
+
     std::cout << "\n";
 }

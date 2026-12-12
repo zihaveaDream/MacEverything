@@ -150,6 +150,37 @@ static void runContentCompactionGuardTests() {
         check(ci2->isFileIndexed(1), "Force: file 1 still indexed after forced compact");
     }
 
+    // Header-only WAL still needs a new base after a physical ID remap.
+    fs::remove_all(tmpDir);
+    fs::create_directories(tmpDir);
+    {
+        auto ci = std::make_shared<ContentIndex>();
+        ci->insertFileInfo(19, 41, ContentIndex::extractTrigrams("bravo"), 123);
+        check(ci->saveToFile(basePath), "Save pre-remap content IDs");
+        ContentIndexPersistence cp(ci, basePath, walPath);
+        cp.attachWAL();
+        ci->remapFileIndices({{19, 3}});
+        cp.compact(true);
+        ContentIndex reloaded;
+        check(reloaded.loadFromFile(basePath) && !reloaded.isFileIndexed(19) && reloaded.isFileIndexed(3),
+              "A remap persists even without live WAL entries");
+    }
+    {
+        ContentIndexWAL wal;
+        check(wal.open(walPath + ".new") && wal.appendRemove(3) &&
+              wal.appendAdd(4, 42, ContentIndex::extractTrigrams("charlie"), 124),
+              "Prepare interrupted content WAL switch");
+        wal.close();
+        auto ci = std::make_shared<ContentIndex>();
+        ContentIndexPersistence cp(ci, basePath, walPath);
+        check(cp.load() && !ci->isFileIndexed(3) && ci->isFileIndexed(4), "Newest content segment wins");
+        cp.attachWAL();
+        cp.compact(true);
+        ContentIndex reloaded;
+        check(reloaded.loadFromFile(basePath) && reloaded.isFileIndexed(4) && !reloaded.isFileIndexed(3) &&
+              !fs::exists(walPath + ".new"), "Recovered content IDs survive compaction");
+    }
+
     // Cleanup
     fs::remove_all(tmpDir);
 

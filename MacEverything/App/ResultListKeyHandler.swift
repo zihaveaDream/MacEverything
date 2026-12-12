@@ -117,6 +117,10 @@ class ResultListKeyView: NSView {
             return
         }
 
+        // A same-query refresh leaves the previous page visible. Keep
+        // forwarding typing and Escape, but ignore result navigation/preview.
+        if coordinator.parent.viewModel.isSearching &&
+            (event.keyCode == 125 || event.keyCode == 126 || event.keyCode == 49) { return }
         switch event.keyCode {
         case 125: // Down arrow
             _ = coordinator.parent.viewModel.selectNext()

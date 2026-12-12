@@ -112,6 +112,74 @@ static bool runPart40() {
         se->shutdown();
     }
 
+    // Empty first launch, opt-in, stable-ID revalidation and scope changes.
+    {
+        const auto root = tmpBase / "content-root";
+        const auto cache = tmpBase / "content-cache";
+        fs::create_directories(root / "excluded");
+        { std::ofstream(root / "Makefile") << "target: build"; }
+        { std::ofstream(root / "story.txt") << "alpha original"; }
+        { std::ofstream(root / "excluded/skip.txt") << "alpha excluded"; }
+        { std::ofstream(root / "binary.txt").write("a\0b", 3); }
+        { std::ofstream(root / "large.txt") << std::string(256, 'z'); }
+        { std::ofstream(root / "empty.txt"); }
+        ServiceConfig cfg;
+        cfg.scanRoots = {root.string()};
+        cfg.cachePath = cache.string();
+        cfg.contentExcludedPaths = {(root / "excluded").string()};
+        cfg.automaticMaintenanceEnabled = cfg.realtimeMonitoring = false;
+        std::atomic<uint32_t> completions{0}, count{0};
+        auto run = [&](auto operation, uint32_t expected) {
+            const auto prior = completions.load();
+            operation();
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (completions == prior && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            check(completions == prior + 1 && count == expected,
+                  "Content startup completes once with the expected count");
+        };
+        auto done = [&](uint32_t n) { count = n; ++completions; };
+        {
+            ServiceEngine service(cfg);
+            service.onContentIndexComplete = done;
+            run([&]{ service.startIncremental(nullptr); }, 0);
+            check(!service.safeContentPersistence() && !fs::exists(cache / "content_index.wal"),
+                  "Fresh empty extensions skip persistence and file enumeration");
+            service.safeContentIndex()->setExtensions({"txt", "Makefile"});
+            service.safeContentIndex()->setMaxFileSize(64);
+            run([&]{ service.rebuildContentIndex(); }, 2);
+            check(service.safeContentIndex()->query("alpha").size() == 1 &&
+                  service.safeContentIndex()->query("target").size() == 1 &&
+                  fs::exists(cache / "content_index.wal"), "Opt-in indexes text and extensionless files only in scope");
+            service.shutdown();
+        }
+        const auto oldTime = fs::last_write_time(root / "story.txt");
+        { std::ofstream(root / "story.txt") << "bravo original"; }
+        fs::last_write_time(root / "story.txt", oldTime);
+        { std::ofstream(root / "added.txt") << "delta fresh"; }
+        {
+            ServiceEngine service(cfg);
+            service.safeContentIndex()->setExtensions({"txt", "Makefile"});
+            service.safeContentIndex()->setMaxFileSize(64);
+            service.onContentIndexComplete = done;
+            run([&]{ service.startFullScan(nullptr); }, 3);
+            auto index = service.safeContentIndex();
+            check(index->query("alpha").empty() && index->query("bravo").size() == 1 &&
+                  index->query("delta").size() == 1, "Restart restores same-second changes and new file IDs");
+            index->setExtensions({});
+            run([&]{ service.rebuildContentIndex(); }, 0);
+            check(service.safeContentIndex()->query("bravo").empty(), "Removed extensions prune old content");
+            service.shutdown();
+        }
+        {
+            ServiceEngine service(cfg);
+            service.onContentIndexComplete = done;
+            run([&]{ service.startFullScan(nullptr); }, 0);
+            check(service.safeContentIndex()->indexedFileCount() == 0, "A cleared configuration survives reopening");
+            service.shutdown();
+        }
+    }
+
     // Clean up
     fs::remove_all(tmpBase);
 

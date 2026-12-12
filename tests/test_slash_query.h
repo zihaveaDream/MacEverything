@@ -291,4 +291,45 @@ static void runSlashQueryTests() {
                   << "ms phase1=" << timing.phase1Ms
                   << "ms path=" << timing.searchPath << "\n";
     }
+
+    // The parent criterion is mandatory only under AND. A terminal slash
+    // component uses the filename matcher, never the parent's text or initials.
+    for (const bool accelerated : {false, true}) {
+        SearchEngineOptions options;
+        options.enablePathTrigramIndex = accelerated;
+        SearchEngine engine(options);
+        std::vector<FileRecord> rows;
+        for (int i = 0; i < 12000; ++i) {
+            rows.push_back({"main-" + std::to_string(i) + ".txt",
+                            i % 100 < 50 ? "/Sources/SrC/sub" : "/other", 1, 1, 1});
+        }
+        rows.push_back({"报告", "/Sources/SrC", 1, 1, 1});
+        rows.push_back({"readme", "/Sources/SrC/main", 1, 1, 1});
+        rows.push_back({"main", "/Sources/SrC", 1, 1, 1});
+        engine.loadRecords(std::move(rows));
+        auto all = engine.query("src/main", 0);
+        check(all.size() == 6001 && all.front() == 12002,
+              "slash scans preserve exact name priority and skip parent-only matches");
+        for (uint32_t limit : {0u, 1u, 100u, 10000u}) {
+            // Add a redundant file predicate to force the generic AST path.
+            const auto reference = engine.query("src/main file:", limit, false);
+            check(engine.query("src/main", limit, false) == reference &&
+                  engine.query("src/main", limit, true) == reference,
+                  "slash scan preserves tied IDs with and without acceleration");
+        }
+        check(engine.query("bg", 0) == std::vector<uint32_t>{12000} &&
+              engine.query("src/bg", 0).empty(), "slash filename ignores initials");
+        QueryTimingInfo timing;
+        auto missed = engine.query("absent/main", 100, true, timing);
+        check(missed.empty() && (!accelerated || (timing.usedTrigram && timing.candidates == 0)),
+              "missing required parent eliminates even a dense matching filename list");
+        check(engine.query("absent/main | readme", 0) == std::vector<uint32_t>{12001},
+              "absent directory does not suppress another OR branch");
+        check(engine.query("!absent/main", 0).size() == 12003,
+              "missing directory under NOT does not eliminate all matches");
+        engine.addRecord({"main", "/added/absent", 1, 1, 1});
+        check(engine.query("absent/main", 0) == std::vector<uint32_t>{12003},
+              "an added parent is immediately searchable after a zero-match query");
+    }
+
 }

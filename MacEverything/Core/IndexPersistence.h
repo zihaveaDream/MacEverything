@@ -31,7 +31,7 @@ public:
     /// Returns the lastEventId from the base file (0 if no file or v1 format).
     uint64_t load();
     uint64_t load(const std::string& expectedConfigSignature);
-    bool needsReconciliation() const { return needsReconciliation_; }
+    bool needsReconciliation() const { return needsReconciliation_.load(); }
     IndexMetadata loadedMetadata() const {
         std::lock_guard<std::recursive_mutex> lock(flushMutex_);
         return lastMetadata_;
@@ -60,10 +60,16 @@ public:
     void compact(const IndexMetadata& metadata, bool force = false) { flush(metadata, force); }
 
     /// Set the ContentIndex so compaction can propagate index remapping.
-    void setContentIndex(std::shared_ptr<ContentIndex> ci) { contentIndex_ = std::move(ci); }
+    void setContentIndex(std::shared_ptr<ContentIndex> ci) {
+        std::lock_guard<std::recursive_mutex> lock(flushMutex_);
+        contentIndex_ = std::move(ci);
+    }
 
     /// Set the ContentIndexPersistence so fullCompact can flush content index after remap.
-    void setContentIndexPersistence(std::shared_ptr<ContentIndexPersistence> cp) { contentPersistence_ = std::move(cp); }
+    void setContentIndexPersistence(std::shared_ptr<ContentIndexPersistence> cp) {
+        std::lock_guard<std::recursive_mutex> lock(flushMutex_);
+        contentPersistence_ = std::move(cp);
+    }
 
     /// Start a GCD timer that flushes with adaptive interval.
     void startAutoCompaction(double intervalSec, std::shared_ptr<FileSystemWatcher> watcher);
@@ -92,6 +98,7 @@ public:
     static constexpr double kDeadSpaceRewriteRatio = 0.5;
 
 private:
+    friend class ServiceEngine; // Serialize content ID publication with compaction.
     std::shared_ptr<SearchEngine> engine_;
     std::shared_ptr<ContentIndex> contentIndex_;
     std::shared_ptr<ContentIndexPersistence> contentPersistence_;
@@ -107,12 +114,19 @@ private:
     dispatch_queue_t  timerQueue_ = nullptr;
     double currentIntervalSec_ = 0;
     mutable std::mutex walMutex_;
+    std::recursive_mutex timerMutex_;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     IndexMetadata lastMetadata_;
-    bool needsReconciliation_ = false;
+    std::atomic<bool> needsReconciliation_{false};
+    bool recoverySegmentNeeded_ = false;
+    bool recoveryBlocked_ = false;
+    IndexWAL::ReadState canonicalRead_, recoveryRead_;
     mutable std::recursive_mutex flushMutex_;
     std::function<IndexMetadata()> metadataProvider_;
 
+    friend struct IndexDurability;
+    bool flushChecked(const IndexMetadata& metadata, bool force);
+    bool fullCompactChecked(const IndexMetadata& metadata);
     bool prepareSnapshotWAL(std::shared_ptr<IndexWAL>& previous);
     bool finishSnapshotWAL(const IndexMetadata& metadata, std::shared_ptr<IndexWAL> previous);
 

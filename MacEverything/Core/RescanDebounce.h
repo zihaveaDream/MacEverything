@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════
 
 #include <set>
+#include <iterator>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -23,69 +24,40 @@ inline bool isPathSubsumedBy(const std::string& child, const std::string& parent
         && child[parent.size()] == '/';
 }
 
-/// Merge `newPaths` into `pending`, applying path subsumption:
-///  - If a new path is already subsumed by a pending path, skip it.
-///  - If a new path subsumes existing pending paths, remove them.
-///  - Deduplicates automatically (std::set).
+/// Sort directory keys with a trailing separator so each parent's descendants
+/// are contiguous. In plain path order "/a-" could hide "/a" from "/a/b".
+inline std::vector<std::string> minimizeRescanPaths(std::vector<std::string> paths) {
+    std::erase(paths, "");
+    for (auto& path : paths) {
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
+        if (path != "/") path.push_back('/');
+    }
+    std::sort(paths.begin(), paths.end());
+    size_t kept = 0;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (kept && paths[i].starts_with(paths[kept - 1])) continue;
+        if (i != kept) paths[kept] = std::move(paths[i]);
+        ++kept;
+    }
+    paths.resize(kept);
+    for (auto& path : paths) {
+        if (path.size() > 1) path.pop_back();
+    }
+    std::sort(paths.begin(), paths.end()); // Preserve existing callback order.
+    return paths;
+}
+
 inline std::set<std::string> mergeRescanPaths(
     const std::set<std::string>& pending,
     const std::vector<std::string>& newPaths)
 {
-    std::set<std::string> result = pending;
-
-    for (const auto& np : newPaths) {
-        // Check if np is already subsumed by something in result
-        bool subsumed = false;
-        for (const auto& existing : result) {
-            if (isPathSubsumedBy(np, existing)) {
-                subsumed = true;
-                break;
-            }
-        }
-        if (subsumed) continue;
-
-        // Remove any existing paths that np subsumes
-        for (auto it = result.begin(); it != result.end(); ) {
-            if (isPathSubsumedBy(*it, np)) {
-                it = result.erase(it);
-            } else {
-                ++it;
-            }
-        }
-
-        result.insert(np);
-    }
-
-    return result;
-}
-
-/// Collapse a batch to the shallowest paths that cover all requested rescans.
-/// This keeps bursty FSEvents batches from carrying thousands of redundant
-/// descendant directories into the debounce queue.
-inline std::vector<std::string> minimizeRescanPaths(std::vector<std::string> paths) {
-    paths.erase(std::remove(paths.begin(), paths.end(), ""), paths.end());
-    std::sort(paths.begin(), paths.end(), [](const std::string& a, const std::string& b) {
-        const auto depthA = std::count(a.begin(), a.end(), '/');
-        const auto depthB = std::count(b.begin(), b.end(), '/');
-        if (depthA != depthB) return depthA < depthB;
-        return a < b;
-    });
-    paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-
-    std::vector<std::string> result;
-    result.reserve(paths.size());
-    for (const auto& path : paths) {
-        bool covered = false;
-        for (const auto& parent : result) {
-            if (isPathSubsumedBy(path, parent)) {
-                covered = true;
-                break;
-            }
-        }
-        if (!covered) result.push_back(path);
-    }
-    std::sort(result.begin(), result.end());
-    return result;
+    if (newPaths.empty()) return pending;
+    std::vector<std::string> paths;
+    paths.reserve(pending.size() + newPaths.size());
+    paths.insert(paths.end(), pending.begin(), pending.end());
+    paths.insert(paths.end(), newPaths.begin(), newPaths.end());
+    paths = minimizeRescanPaths(std::move(paths));
+    return {std::make_move_iterator(paths.begin()), std::make_move_iterator(paths.end())};
 }
 
 /// Returns true if the given path was rescanned too recently

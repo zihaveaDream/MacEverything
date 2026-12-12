@@ -1,4 +1,5 @@
 #pragma once
+#include "event_writer.h"
 // ═══════════════════════════════════════════════════════
 //  Part 6: End-to-End Integration Test
 //  (FSEvents -> SearchEngine pipeline)
@@ -59,6 +60,7 @@ static void runEndToEndTest() {
                 engine.updateByPath(path, std::move(record));
             }
         }
+        std::lock_guard lock(mtx);
         changeCount.fetch_add(1);
         cv.notify_all();
     });
@@ -74,11 +76,8 @@ static void runEndToEndTest() {
 
     // Create a file
     int prevCount = changeCount.load();
-    {
-        std::ofstream ofs(tmpDir + "/e2e_test.txt");
-        ofs << "e2e test content\n";
-    }
-    waitForChange(prevCount, 3000);
+    check(runEventWriter(tmpDir, R"(echo e2e test content > "$1/e2e_test.txt")"), "E2E: child create");
+    check(waitForChange(prevCount, 3000), "E2E: watcher delivered the file event");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     auto res = engine.query("e2e_test");
@@ -92,8 +91,8 @@ static void runEndToEndTest() {
 
     // Rename the file
     prevCount = changeCount.load();
-    fs::rename(tmpDir + "/e2e_test.txt", tmpDir + "/e2e_renamed.txt");
-    waitForChange(prevCount, 3000);
+    check(runEventWriter(tmpDir, R"(/bin/mv "$1/e2e_test.txt" "$1/e2e_renamed.txt")"), "E2E: child rename");
+    check(waitForChange(prevCount, 3000), "E2E: watcher delivered the file event");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     res = engine.query("e2e_renamed");
@@ -108,8 +107,8 @@ static void runEndToEndTest() {
 
     // Delete the file
     prevCount = changeCount.load();
-    fs::remove(tmpDir + "/e2e_renamed.txt");
-    waitForChange(prevCount, 3000);
+    check(runEventWriter(tmpDir, R"(/bin/rm "$1/e2e_renamed.txt")"), "E2E: child delete");
+    check(waitForChange(prevCount, 3000), "E2E: watcher delivered the file event");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     res = engine.query("e2e_renamed");

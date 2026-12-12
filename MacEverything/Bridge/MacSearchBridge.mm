@@ -20,9 +20,9 @@ static std::vector<std::string> NSStringArrayToVector(NSArray<NSString *> *array
 }
 
 @interface MEFileResult ()
-@property (nonatomic, readwrite) NSString *databaseID;
-@property (nonatomic, readwrite) NSString *databaseName;
-@property (nonatomic, readwrite) BOOL online;
+- (instancetype)initWithName:(NSString *)name path:(NSString *)path type:(uint8_t)type
+                        size:(uint64_t)size modTime:(time_t)modTime databaseID:(NSString *)databaseID
+                databaseName:(NSString *)databaseName online:(BOOL)online;
 @end
 
 @interface MEIndexDatabase ()
@@ -56,6 +56,13 @@ static ServiceConfig localConfiguration(ServiceConfig config) {
                         type:(uint8_t)type
                         size:(uint64_t)size
                      modTime:(time_t)modTime {
+    return [self initWithName:name path:path type:type size:size modTime:modTime
+                   databaseID:@"local" databaseName:NSLocalizedString(@"This Mac", nil) online:YES];
+}
+
+- (instancetype)initWithName:(NSString *)name path:(NSString *)path type:(uint8_t)type
+                        size:(uint64_t)size modTime:(time_t)modTime databaseID:(NSString *)databaseID
+                databaseName:(NSString *)databaseName online:(BOOL)online {
     self = [super init];
     if (self) {
         _name = [name copy];
@@ -63,9 +70,9 @@ static ServiceConfig localConfiguration(ServiceConfig config) {
         _type = type;
         _size = size;
         _modTime = modTime;
-        _databaseID = @"local";
-        _databaseName = NSLocalizedString(@"This Mac", nil);
-        _online = YES;
+        _databaseID = [databaseID copy];
+        _databaseName = [databaseName copy];
+        _online = online;
     }
     return self;
 }
@@ -563,16 +570,24 @@ static ServiceConfig localConfiguration(ServiceConfig config) {
 
 static NSArray<MEFileResult *> *bridgeDatabaseResults(const std::vector<DatabaseFileResult>& rows) {
     NSMutableArray<MEFileResult *> *results = [NSMutableArray arrayWithCapacity:rows.size()];
+    // Keep at most one directory and source translation. The owning C++
+    // vector is immutable for this synchronous call, including all views below.
+    const DatabaseFileResult *previous = nullptr;
+    NSString *database = nil, *databaseName = nil, *parent = nil;
     for (const auto& row : rows) {
         const auto& r = row.record;
+        if (!previous || previous->databaseID != row.databaseID || previous->databaseName != row.databaseName) {
+            database = [NSString stringWithUTF8String:row.databaseID.c_str()];
+            databaseName = [NSString stringWithUTF8String:row.databaseName.c_str()];
+        }
+        if (!previous || previous->record.path != r.path)
+            parent = [NSString stringWithUTF8String:r.path.c_str()];
+        previous = &row;
         NSString *name = [NSString stringWithUTF8String:r.name.c_str()];
-        NSString *path = [NSString stringWithUTF8String:r.path.c_str()];
-        if (!name || !path) continue;
-        MEFileResult *result = [[MEFileResult alloc] initWithName:name path:path type:r.type size:r.size modTime:r.modTime];
-        result.databaseID = [NSString stringWithUTF8String:row.databaseID.c_str()];
-        result.databaseName = [NSString stringWithUTF8String:row.databaseName.c_str()];
-        result.online = row.online;
-        [results addObject:result];
+        if (!name || !parent) continue;
+        [results addObject:[[MEFileResult alloc] initWithName:name path:parent
+                                                        type:r.type size:r.size modTime:r.modTime
+                                                  databaseID:database databaseName:databaseName online:row.online]];
     }
     return results;
 }

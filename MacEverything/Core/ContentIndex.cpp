@@ -26,6 +26,7 @@ ContentIndex::ContentIndex() {
 
 void ContentIndex::setExtensions(const std::vector<std::string>& exts) {
     std::unique_lock lock(mutex_);
+    ++settingsGeneration_;
     extensions_.clear();
     for (const auto& ext : exts) {
         extensions_.insert(me::toLower(ext));
@@ -34,6 +35,7 @@ void ContentIndex::setExtensions(const std::vector<std::string>& exts) {
 
 void ContentIndex::setMaxFileSize(uint64_t bytes) {
     std::unique_lock lock(mutex_);
+    ++settingsGeneration_;
     maxFileSize_ = bytes;
 }
 
@@ -49,7 +51,7 @@ uint64_t ContentIndex::getMaxFileSize() const {
 
 // --- Helpers ---
 
-uint64_t ContentIndex::hashContent(const std::string& content) {
+uint64_t ContentIndex::hashContent(std::string_view content) {
     // FNV-1a hash
     uint64_t hash = 14695981039346656037ULL;
     for (unsigned char c : content) {
@@ -110,7 +112,30 @@ std::string ContentIndex::readFileIfText(const std::string& path, uint64_t maxSi
 // --- Trigram extraction ---
 
 std::vector<Trigram> ContentIndex::extractTrigrams(const std::string& text) {
+    return extractTrigramsFromView(text);
+}
+
+std::vector<Trigram> ContentIndex::extractTrigramsFromView(std::string_view text) {
     if (text.size() < 3) return {};
+    auto fold = [](unsigned char c) { return static_cast<uint8_t>(std::tolower(c)); };
+    auto a = fold(text[0]), b = fold(text[1]);
+
+    // Most filenames and search terms fit here. At most 30 postings
+    // are compared in first-occurrence order, avoiding the 2 MiB bitmap
+    // initialization on each new search worker.
+    if (text.size() <= 32) {
+        std::vector<Trigram> result;
+        result.reserve(text.size() - 2);
+        for (size_t i = 2; i < text.size(); ++i) {
+            const auto c = fold(text[i]);
+            const auto value = makeTrigram(a, b, c);
+            if (std::find(result.begin(), result.end(), value) == result.end())
+                result.push_back(value);
+            a = b;
+            b = c;
+        }
+        return result;
+    }
 
     // C-1: thread_local bitmap avoids 2MB allocation per call.
     // Only the dirty bits are cleared each call — O(unique_trigrams) instead of O(2^24).
@@ -122,12 +147,11 @@ std::vector<Trigram> ContentIndex::extractTrigrams(const std::string& text) {
     dirty.clear();
 
     std::vector<Trigram> result;
-
-    for (size_t i = 0; i + 2 < text.size(); i++) {
-        uint8_t a = static_cast<uint8_t>(std::tolower(static_cast<unsigned char>(text[i])));
-        uint8_t b = static_cast<uint8_t>(std::tolower(static_cast<unsigned char>(text[i + 1])));
-        uint8_t c = static_cast<uint8_t>(std::tolower(static_cast<unsigned char>(text[i + 2])));
-        Trigram t = makeTrigram(a, b, c);
+    for (size_t i = 2; i < text.size(); ++i) {
+        const auto c = fold(text[i]);
+        const Trigram t = makeTrigram(a, b, c);
+        a = b;
+        b = c;
         if (!seen[t]) {
             seen[t] = true;
             dirty.push_back(t);
@@ -296,7 +320,6 @@ bool ContentIndex::indexFile(uint32_t fileIndex, const std::string& fullPath, ti
     }
 
     uint64_t hash = hashContent(content);
-    auto trigrams = extractTrigrams(content);
 
     // Check if already indexed with same hash
     {
@@ -316,6 +339,8 @@ bool ContentIndex::indexFile(uint32_t fileIndex, const std::string& fullPath, ti
             return false; // already up-to-date, no change made
         }
     }
+
+    auto trigrams = extractTrigrams(content);
 
     // Update index (exclusive lock)
     std::unique_lock lock(mutex_);
@@ -382,9 +407,31 @@ void ContentIndex::removeFileInternal(uint32_t fileIndex) {
     fileInfos_.erase(it);
 }
 
+// Rebuild sorted posting lists from the final, unique file IDs. Both
+// snapshot loading and compaction can encounter IDs in arbitrary order.
+static void rebuildPostings(const std::unordered_map<uint32_t, ContentFileInfo>& infos,
+                            std::unordered_map<Trigram, std::vector<uint32_t>>& postings) {
+    postings.clear();
+    // Sort IDs once instead of inserting at arbitrary offsets in each list.
+    std::vector<uint32_t> ordered;
+    ordered.reserve(infos.size());
+    for (const auto& [id, info] : infos) ordered.push_back(id);
+    std::sort(ordered.begin(), ordered.end());
+    for (auto id : ordered) {
+        for (Trigram tri : infos.at(id).trigrams) {
+            auto& list = postings[tri];
+            if (list.empty() || list.back() != id) list.push_back(id);
+        }
+    }
+}
+
 void ContentIndex::remapFileIndices(const std::unordered_map<uint32_t, uint32_t>& remap) {
     std::unique_lock lock(mutex_);
+    remapFileIndicesUnlocked(remap);
+}
 
+void ContentIndex::remapFileIndicesUnlocked(const std::unordered_map<uint32_t, uint32_t>& remap) {
+    ++remapGeneration_;
     // Rebuild fileInfos_ with new indices
     std::unordered_map<uint32_t, ContentFileInfo> newFileInfos;
     for (auto& [oldIdx, info] : fileInfos_) {
@@ -396,17 +443,7 @@ void ContentIndex::remapFileIndices(const std::unordered_map<uint32_t, uint32_t>
     }
     fileInfos_ = std::move(newFileInfos);
 
-    // Rebuild inverted index from scratch
-    invertedIndex_.clear();
-    for (auto& [fileIdx, info] : fileInfos_) {
-        for (Trigram tri : info.trigrams) {
-            auto& list = invertedIndex_[tri];
-            auto pos = std::lower_bound(list.begin(), list.end(), fileIdx);
-            if (pos == list.end() || *pos != fileIdx) {
-                list.insert(pos, fileIdx);
-            }
-        }
-    }
+    rebuildPostings(fileInfos_, invertedIndex_);
 }
 
 uint32_t ContentIndex::pruneStaleEntries(const std::unordered_set<uint32_t>& validFileIndices) {
@@ -614,8 +651,8 @@ bool ContentIndex::saveToFile(const std::string& path) const {
     }
 
     // H-2: fsync before close to ensure data reaches disk before rename
-    if (ok) fsync(fileno(f));
-    fclose(f);
+    if (ok) ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (fclose(f) != 0) ok = false;
 
     if (!ok) {
         remove(tmpPath.c_str());
@@ -697,12 +734,6 @@ bool ContentIndex::loadFromFile(const std::string& path) {
             lastModTime = static_cast<time_t>(modTime64);
         }
 
-        // H4 fix: Use push_back during bulk load — O(1) per insert instead of
-        // O(N) sorted insertion. Final sort+dedup happens below after all entries.
-        for (Trigram tri : trigrams) {
-            newInvertedIndex[tri].push_back(fileIndex);
-        }
-
         ContentFileInfo info;
         info.contentHash = contentHash;
         info.trigrams = std::move(trigrams);
@@ -712,10 +743,7 @@ bool ContentIndex::loadFromFile(const std::string& path) {
 
     fclose(f);
 
-    // Sort all posting lists for binary search during query
-    for (auto& [tri, list] : newInvertedIndex) {
-        std::sort(list.begin(), list.end());
-    }
+    rebuildPostings(newFileInfos, newInvertedIndex);
 
     // Swap into live data
     std::unique_lock lock(mutex_);

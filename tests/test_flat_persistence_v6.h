@@ -39,6 +39,9 @@ static void testV6BasicRoundtrip() {
     FlatIndexWriter writer(v6Path);
     IndexMetadata meta;
     meta.lastEventId = 42;
+    meta.timestamp = 1700000000;
+    meta.extra = {{"", ""}, {"config_signature", "配置"}, {"binary", std::string("a\0b", 3)},
+                  {"retry_paths", std::string(65537, 'x')}};
     check(writer.fullRewrite(*engine, meta), "V6-1: fullRewrite succeeds");
 
     // Load into fresh engine
@@ -47,6 +50,8 @@ static void testV6BasicRoundtrip() {
     IndexMetadata loadedMeta;
     check(reader.load(*engine2, &loadedMeta), "V6-1: load succeeds");
     check(loadedMeta.lastEventId == 42, "V6-1: lastEventId preserved");
+    check(loadedMeta.timestamp == meta.timestamp && loadedMeta.extra == meta.extra,
+          "V6-1: timestamp, empty, Unicode, binary and long metadata preserved");
     check(engine2->recordCount() == 2048, "V6-1: recordCount matches");
     check(engine2->liveRecordCount() == 2048, "V6-1: liveCount matches");
 
@@ -178,10 +183,11 @@ static void testV6CRCCorruption() {
     FlatIndexWriter writer(v6Path);
     IndexMetadata meta;
     meta.lastEventId = 10;
+    meta.extra["config_signature"] = "abc";
     check(writer.fullRewrite(*engine, meta), "V6-3: write for CRC test");
 
     // Corrupt 1 byte in a section body (past header + section table)
-    // Header = 64 bytes, section table = 11 * 24 = 264 bytes, data starts at 328
+    constexpr auto dataStart = FlatIndexWriter::kHeaderSize + FlatIndexWriter::kSectionCount * 24;
     {
         auto fileSize = fs::file_size(v6Path);
         check(fileSize > 400, "V6-3: file large enough for corruption test");
@@ -189,7 +195,7 @@ static void testV6CRCCorruption() {
         check(f != nullptr, "V6-3: open v6 file for tampering");
         if (f) {
             // Corrupt a byte in the first section data area
-            fseek(f, 350, SEEK_SET);
+            fseek(f, dataStart + sizeof(uint32_t), SEEK_SET);
             uint8_t garbage = 0xFF;
             fwrite(&garbage, 1, 1, f);
             fclose(f);
@@ -203,6 +209,75 @@ static void testV6CRCCorruption() {
     bool loadResult = reader.load(*engine2, &loadedMeta);
     std::cerr.clear();
     check(!loadResult, "V6-3: load fails when section data is corrupted");
+
+    // Check the exact on-disk order and offsets, including metadata between the time columns.
+    check(writer.fullRewrite(*engine, meta), "V6-3: restore snapshot for layout validation");
+    {
+        std::fstream file(v6Path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(FlatIndexWriter::kHeaderSize);
+        uint64_t next = dataStart, metadataEnd = 0;
+        bool contiguous = true;
+        for (uint32_t expected : {1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13}) {
+            uint32_t id = 0, reserved = 0, length = 0, crc = 0;
+            uint64_t offset = 0;
+            file.read(reinterpret_cast<char*>(&id), sizeof(id));
+            file.read(reinterpret_cast<char*>(&reserved), sizeof(reserved));
+            file.read(reinterpret_cast<char*>(&offset), sizeof(offset));
+            file.read(reinterpret_cast<char*>(&length), sizeof(length));
+            file.read(reinterpret_cast<char*>(&crc), sizeof(crc));
+            contiguous &= file.good() && id == expected && reserved == 0 && offset == next;
+            next += length;
+            if (id == FlatIndexWriter::kSectionMetadataKV) metadataEnd = next;
+        }
+        check(contiguous && next == fs::file_size(v6Path), "V6-3: contiguous v6 sections in wire order");
+        if (contiguous && metadataEnd > dataStart) {
+            file.seekp(metadataEnd - 1);
+            file.put('d'); // The value remains syntactically valid but its CRC must fail.
+            file.close();
+            check(file.good() && !reader.load(*engine2, &loadedMeta) && engine2->recordCount() == 0,
+                  "V6-3: metadata byte corruption rejected before installing columns");
+        } else {
+            check(false, "V6-3: find metadata section");
+        }
+    }
+
+    // A correct CRC alone cannot validate offsets used by the in-memory views.
+    for (const auto id : {FlatIndexWriter::kSectionNamesOrig,
+                          FlatIndexWriter::kSectionPathIndices}) {
+        check(writer.fullRewrite(*engine, meta), "V6-3: restore clean snapshot");
+        std::fstream file(v6Path, std::ios::in | std::ios::out | std::ios::binary);
+        const auto slot = FlatIndexWriter::kHeaderSize + 24 * (id == FlatIndexWriter::kSectionNamesOrig ? 0 : 3);
+        file.seekg(slot + 8);
+        uint64_t offset = 0;
+        uint32_t bytes = 0;
+        file.read(reinterpret_cast<char*>(&offset), sizeof(offset));
+        file.read(reinterpret_cast<char*>(&bytes), sizeof(bytes));
+        std::vector<char> section(bytes);
+        file.seekg(offset);
+        file.read(section.data(), section.size());
+        if (!file || bytes < 12) {
+            check(false, "V6-3: read section for structural validation");
+            continue;
+        }
+        uint32_t position = 0;
+        if (id == FlatIndexWriter::kSectionNamesOrig) {
+            memcpy(&position, section.data(), sizeof(position));
+            position += 8;
+        }
+        if (position > bytes - 4) {
+            check(false, "V6-3: find first string offset");
+            continue;
+        }
+        memset(section.data() + position, 0xff, 4);
+        uint32_t crc = IndexWAL::crc32(section.data(), bytes);
+        file.seekp(offset);
+        file.write(section.data(), bytes);
+        file.seekp(slot + 20);
+        file.write(reinterpret_cast<char*>(&crc), sizeof(crc));
+        file.close();
+        check(file.good() && !reader.load(*engine2, &loadedMeta) && engine2->recordCount() == 0,
+              "V6-3: reject invalid parent or pool offset before installing columns");
+    }
 
     fs::remove_all(tmpDir);
 }

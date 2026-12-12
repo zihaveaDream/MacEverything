@@ -39,3 +39,6 @@ docs/superpowers/
 # Local build logs
 error.log
 error_*
+
+# Local benchmark data, isolated worktrees and test outputs
+/.tmp/

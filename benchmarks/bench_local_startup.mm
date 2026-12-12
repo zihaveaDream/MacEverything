@@ -41,10 +41,10 @@ static FileRecord fromDisk(const fs::path& path) {
     record.devId = st.st_dev;
     return record;
 }
-static size_t validateFixture(const fs::path& base) {
-    require(base.parent_path() == "/private/tmp" &&
+static size_t validateFixture(const fs::path& base, const fs::path& root = "/private/tmp") {
+    require(base.parent_path() == root &&
             base.filename().string().starts_with("maceverything-local-startup-"),
-            "Fixture must be created by this benchmark under /private/tmp");
+            "Fixture must be created by this benchmark under the selected root");
     require(!fs::is_symlink(base), "Fixture must not be a symlink");
     std::ifstream marker(base / "fixture.txt");
     std::string magic;
@@ -74,10 +74,10 @@ static Artifact inspect(const fs::path& path) {
     }
     return {static_cast<uint64_t>(st.st_size), st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, hash};
 }
-static void prepare(size_t files) {
+static fs::path prepare(size_t files, const fs::path& root = "/private/tmp") {
     require(files >= 1000 && files <= 50000, "File count must be between 1,000 and 50,000");
-    char pattern[] = "/private/tmp/maceverything-local-startup-XXXXXX";
-    const auto created = mkdtemp(pattern);
+    auto pattern = (root / "maceverything-local-startup-XXXXXX").string();
+    const auto created = mkdtemp(pattern.data());
     require(created != nullptr, "Unable to create fixture");
     const fs::path base(created);
     fs::create_directory(base / "data");
@@ -114,6 +114,7 @@ static void prepare(size_t files) {
               << "files=" << files << '\n'
               << "records=" << engine.liveRecordCount() << '\n'
               << "fixture_generation_ms=" << elapsed(start) << '\n';
+    return base;
 }
 struct Sample {
     double cachedReadyMs = 0;
@@ -127,7 +128,10 @@ struct Sample {
     size_t pinyinResults = 0;
     bool didFullScan = false;
 };
-static Sample startAndMeasure(const ServiceConfig& config, size_t files) {
+static Sample startAndMeasure(const ServiceConfig& config, size_t files, [[maybe_unused]] const char* prefix) {
+#ifdef ME_COLLECTOR_DRIVER
+    resetCounters();
+#endif
     ServiceEngine service(config);
     Sample sample;
     std::atomic<bool> ready {false};
@@ -161,8 +165,18 @@ static Sample startAndMeasure(const ServiceConfig& config, size_t files) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     sample.allReadyMs = elapsed(start);
+#ifdef ME_COLLECTOR_DRIVER
+    reportResources(prefix);
+    reportCounters(prefix);
+#endif
     // Join all startup work; no Phase 2 work can be hidden by early teardown.
+#ifdef ME_COLLECTOR_DRIVER
+    const auto shutdownStart = Clock::now();
+#endif
     service.shutdown();
+#ifdef ME_COLLECTOR_DRIVER
+    std::cout << prefix << "_shutdown_ms=" << elapsed(shutdownStart) << '\n';
+#endif
     sample.records = engine->recordCount();
     sample.liveRecords = engine->liveRecordCount();
     sample.pinyinResults = engine->query("hyjy", 0).size();
@@ -189,6 +203,7 @@ static void forceZeroCursor(const fs::path& cache) {
     persistence.load();
     persistence.attachWAL();
     persistence.flush(0, true);
+    require(persistence.loadedMetadata().lastEventId == 0, "Unable to persist zero cursor");
 }
 static void printSample(const char* prefix, const Sample& sample) {
     std::cout << prefix << "cached_ready_ms=" << sample.cachedReadyMs << '\n'
@@ -201,14 +216,15 @@ static void printSample(const char* prefix, const Sample& sample) {
               << prefix << "verified_files=" << sample.verifiedFiles << '\n'
               << prefix << "pinyin_results=" << sample.pinyinResults << '\n';
 }
-static void run(const fs::path& base, const std::string& label) {
-    const auto files = validateFixture(base);
+static void run(const fs::path& base, const std::string& label,
+                const fs::path& root = "/private/tmp", const std::string& source = "template") {
+    const auto files = validateFixture(base, root);
     require(!label.empty() && label.size() < 60 &&
             label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == std::string::npos,
             "Use a simple unique label containing letters, numbers, hyphens or underscores");
     const auto cache = base / ("cache-" + label);
     require(!fs::exists(cache), "Sample label already exists; use a new label");
-    fs::copy(base / "template", cache, fs::copy_options::recursive);
+    fs::copy(base / source, cache, fs::copy_options::recursive);
     me::Logger::instance().init((base / ("logs-" + label)).string(), me::LogLevel::Info);
     ServiceConfig config;
     config.scanRoots = {(base / "data").string()};
@@ -216,13 +232,13 @@ static void run(const fs::path& base, const std::string& label) {
     config.realtimeMonitoring = false;
     config.contentIndexingEnabled = false;
     config.automaticMaintenanceEnabled = false;
-    const auto repair = startAndMeasure(config, files);
+    const auto repair = startAndMeasure(config, files, "repair");
     const auto snapshotBefore = inspect(cache / "index.v6");
     const auto walBefore = inspect(cache / "index.wal");
     // A cursor-only checkpoint forces the same reconciliation path on the restart.
     // It does not replace or change index.v6 or the empty WAL.
     forceZeroCursor(cache);
-    const auto unchanged = startAndMeasure(config, files);
+    const auto unchanged = startAndMeasure(config, files, "unchanged");
     const auto snapshotAfter = inspect(cache / "index.v6");
     const auto walAfter = inspect(cache / "index.wal");
     const bool correct = snapshotBefore == snapshotAfter && walBefore.bytes == walAfter.bytes &&
@@ -242,6 +258,7 @@ static void run(const fs::path& base, const std::string& label) {
               << "checks_passed=" << correct << '\n';
     require(correct, "Unchanged restart rewrote data or changed record counts");
 }
+#ifndef ME_COLLECTOR_DRIVER
 int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string(argv[1]) == "prepare") prepare(std::stoul(argv[2]));
@@ -256,3 +273,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+#endif

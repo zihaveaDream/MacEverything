@@ -31,6 +31,13 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
     namePool_ = std::move(namePool);
     pinyinInitialsPool_.clear();
     pinyinInitialsTrigramIndex_.clear();
+    // A reused engine must not consult postings from the previous snapshot.
+    // All queries use the linear matcher until this generation is published.
+    nameTrigramIndex_.clear();
+    pathTrigramIndex_.clear();
+    extensionIndex_.clear();
+    cjkBigramIndex_.clear();
+    pathIdxToRecords_.clear();
     pathIndices_ = std::move(pathIndices);
     pathPool_ = std::move(pathPool);
     types_ = std::move(types);
@@ -58,69 +65,16 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
     for (uint32_t i = 0; i < pathPool_.entryCount(); i++) {
         if (pathPool_.isLive(i)) {
             pathLookup_[pathPool_.str(i)] = i;
-            lowerPathLookup_[lowerPathStr(pathPool_, i)] = i;
+            lowerPathLookup_[directoryKey(pathPool_, i)] = i;
         }
     }
 
-    // Build pathIndex_ (lowercase full path -> record index)
-    // Parallelize full-path construction
-    unsigned numThreads = std::thread::hardware_concurrency();
-    if (numThreads < 1) numThreads = 1;
-    if (numThreads > 32) numThreads = 32;
-    size_t chunkSize = (n + numThreads - 1) / numThreads;
-    std::vector<std::string> loweredPaths(n);
-    {
-        std::vector<std::thread> pathThreads;
-        pathThreads.reserve(numThreads);
-        for (unsigned t = 0; t < numThreads; t++) {
-            size_t start = t * chunkSize;
-            size_t end = std::min(start + chunkSize, static_cast<size_t>(n));
-            if (start >= end) break;
-            pathThreads.emplace_back([this, &loweredPaths, start, end] {
-                for (size_t i = start; i < end; i++) {
-                    uint32_t idx = static_cast<uint32_t>(i);
-                    loweredPaths[i] = makeFullPath(lowerPathStr(pathPool_, pathIndices_[idx]),
-                                                   namePool_.view(idx));
-                }
-            });
-        }
-        for (auto& th : pathThreads) th.join();
-    }
-
-    // Insert into pathIndex_ and merge tombstone dedup (last-wins overwrites)
-    pathIndex_.clear();
-    pathIndexCollisions_.clear();
-    uint32_t actualLive = 0;
-    if (options_.enablePathIndex) {
-        pathIndex_.reserve(n);
-        for (uint32_t i = 0; i < n; i++) {
-            if (types_[i] == 0) continue;
-            setPathIndexUnlocked(loweredPaths[i], i);
-        }
-
-        // Tombstone orphaned duplicates: records not in pathIndex_ as winners
-        std::vector<bool> isWinner(n, false);
-        for (const auto& [_, idx] : pathIndex_) {
-            isWinner[idx] = true;
-        }
-        for (const auto& [_, list] : pathIndexCollisions_) {
-            for (uint32_t idx : list) isWinner[idx] = true;
-        }
-        for (uint32_t i = 0; i < n; i++) {
-            if (types_[i] == 0) continue;
-            if (isWinner[i]) {
-                actualLive++;
-            } else {
-                tombstoneAt(i);
-            }
-        }
-    } else {
-        for (uint32_t i = 0; i < n; i++) {
-            if (types_[i] != 0) actualLive++;
-        }
-    }
+    const uint32_t actualLive = rebuildPathIndexUnlocked();
 
     liveCount_.store(actualLive, std::memory_order_relaxed);
+    // Startup reconciliation and WAL replay need complete child lists before
+    // the path trigram accelerator is available.
+    rebuildPathIdxToRecords();
 
     // Recent results are part of the launch-critical surface, not a secondary
     // search accelerator. Build this bounded cache now so an empty search can
@@ -129,7 +83,7 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
 
     // Phase 2: defer trigram index building to background
     phase2Pending_.store(true, std::memory_order_release);
-    phase2StartRecordCount_ = static_cast<uint32_t>(types_.size());
+    ++phase2Epoch_;
 
     // Initialize dirty page bitmap
     uint32_t pageCount = (n + kRecordsPerPage - 1) / kRecordsPerPage;
@@ -141,13 +95,16 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
 }
 
 void SearchEngine::completePhase2() {
+    // Concurrent refreshes share a single build without holding the query lock.
+    std::lock_guard buildLock(phase2BuildMutex_);
+    bool allowParallel = true;
     if (!phase2Pending_.load(std::memory_order_acquire)) return;
 
     {
         std::shared_lock lock(mutex_);
         // Peak transient footprint of completePhase2(): the lightweight snapshot
         // (types/modTimes/string pools/path indices) plus all secondary indices
-        // (name/pinyin/path trigrams, pathIdxToRecords, extension, CJK bigram).
+        // (name/pinyin/path trigrams, extension, CJK bigram).
         // ~200 B/record was the measured peak across our test corpora; it is a
         // rough upper bound, not an exact figure.
         constexpr uint64_t kEstimatedBytesPerRecord = 200;
@@ -176,6 +133,8 @@ void SearchEngine::completePhase2() {
                                     + vmstat.purgeable_count;
             availableBytes = availablePages * vm_page_size;
         }
+        // Close to the memory ceiling, avoid concurrent table reallocations.
+        allowParallel = availableBytes == 0 || estimatedBytes <= availableBytes / 2;
         if (availableBytes > 0 &&
             estimatedBytes > availableBytes * kMemoryBudgetNumerator / kMemoryBudgetDenominator) {
             LOG_WARN("SearchEngine", "Phase 2 skipped: need ~" << (estimatedBytes >> 20)
@@ -197,55 +156,95 @@ void SearchEngine::completePhase2() {
     StringPool snapNamePool;
     StringPool snapOrigNamePool;
     StringPool snapPathPool;
-    std::vector<uint32_t> snapPathIndices;
     uint32_t snapPathPoolSize;
     uint32_t snapSize;
+    uint32_t indexedLive;
+    uint64_t epoch;
+    uint64_t compaction;
     {
         std::shared_lock lock(mutex_);
+        if (!isPhase2Pending()) return;
+        epoch = phase2Epoch_;
+        compaction = compactionGeneration();
+        indexedLive = liveCount_.load(std::memory_order_relaxed);
         snapTypes = types_;
         snapNamePool = namePool_;
         if (options_.enablePinyinInitials) snapOrigNamePool = origNamePool_;
-        snapPathPool = pathPool_;
-        snapPathIndices = pathIndices_;
+        if (options_.enablePathTrigramIndex) {
+            snapPathPool = pathPool_;
+        }
         snapPathPoolSize = pathPool_.entryCount();
         snapSize = static_cast<uint32_t>(types_.size());
     }
 
-    // Build all indices without holding any lock (~3s)
-    auto trigramIndex = buildTrigramIndexFromData(snapTypes, snapNamePool);
-    StringPool pinyinInitialsPool;
-    std::unordered_map<Trigram, std::vector<uint32_t>> pinyinInitialsTrigramIndex;
-    if (options_.enablePinyinInitials) {
-        pinyinInitialsPool = buildPinyinInitialsPoolFromData(snapOrigNamePool);
-        pinyinInitialsTrigramIndex = buildTrigramIndexFromData(snapTypes, pinyinInitialsPool);
-    }
-    std::unordered_map<Trigram, std::vector<uint32_t>> pathTrigramIndex;
-    std::vector<std::vector<uint32_t>> pathIdxToRecords;
-    if (options_.enablePathTrigramIndex) {
-        pathTrigramIndex = buildPathTrigramIndexFromData(snapPathPool);
-        pathIdxToRecords = buildPathIdxToRecordsFromData(snapTypes, snapPathIndices, snapPathPoolSize);
-    }
-    auto extensionIndex = buildExtensionIndexFromData(snapTypes, snapNamePool);
-    auto cjkBigramIndex = buildCJKBigramIndexFromData(snapTypes, snapNamePool);
+    auto next = buildSecondaryIndices(snapTypes, snapNamePool, snapOrigNamePool, snapPathPool,
+                                     allowParallel);
+    auto stillCurrent = [&] {
+        return isPhase2Pending() && phase2Epoch_ == epoch && compactionGeneration() == compaction;
+    };
 
-    LOG_INFO("SearchEngine", "Phase 2: indices built, swapping under lock...");
+    // Pending updates only append new IDs or retire old ones. Copy bounded
+    // batches under a reader lock, then derive their keys outside the lock.
+    // A continuously mutating volume cannot starve the final publication.
+    uint32_t processed = snapSize;
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        std::vector<SecondaryTail> tail;
+        {
+            std::shared_lock lock(mutex_);
+            if (!stillCurrent()) return;
+            const auto end = std::min<size_t>(types_.size(), size_t(processed) + 2048);
+            if (end == processed) break;
+            tail.reserve(end - processed);
+            for (uint32_t i = processed; i < end; ++i) {
+                tail.push_back({namePool_.str(i),
+                                options_.enablePinyinInitials ? origNamePool_.str(i) : std::string{},
+                                types_[i] != 0});
+            }
+        }
+        extendSecondaryIndices(next, processed, tail);
+        for (const auto& row : tail) {
+            if (row.live) ++indexedLive;
+            ++processed;
+        }
+    }
 
-    // Swap under unique lock and replay mutations that occurred during build
+    // Late deletes are also filtered by the authoritative types_ column on
+    // every query. Remove retired IDs from the snapshot outside the write lock.
+    std::vector<uint8_t> liveTypes;
+    {
+        std::shared_lock lock(mutex_);
+        if (!stillCurrent()) return;
+        // Every replacement also appends a new ID. If all appended IDs
+        // have caught up and the count still matches, none were retired.
+        if (processed != types_.size() || indexedLive != liveCount_.load(std::memory_order_relaxed))
+            liveTypes.assign(types_.begin(), types_.begin() + processed);
+    }
+    if (!liveTypes.empty()) {
+        auto retired = [&](uint32_t id) { return !liveTypes[id]; };
+        auto prune = [&](auto& index) {
+            for (auto& [key, ids] : index) std::erase_if(ids, retired);
+        };
+        prune(next.names);
+        prune(next.pinyin);
+        prune(next.extensions);
+        prune(next.bigrams);
+    }
+
     {
         std::unique_lock lock(mutex_);
-
-        nameTrigramIndex_ = std::move(trigramIndex);
-        pinyinInitialsPool_ = std::move(pinyinInitialsPool);
-        pinyinInitialsTrigramIndex_ = std::move(pinyinInitialsTrigramIndex);
-        pathTrigramIndex_ = std::move(pathTrigramIndex);
-        pathIdxToRecords_ = std::move(pathIdxToRecords);
-        extensionIndex_ = std::move(extensionIndex);
-        cjkBigramIndex_ = std::move(cjkBigramIndex);
+        if (!stillCurrent()) return;
+        installSecondaryIndices(std::move(next));
+        // New parent paths already have child lists; only their trigrams
+        // are missing from the snapshot.
+        if (options_.enablePathTrigramIndex) {
+            for (uint32_t pi = snapPathPoolSize; pi < pathPool_.entryCount(); ++pi)
+                ensurePathTrigramsForPathIdx(pi);
+        }
 
         // Replay records added during Phase 2 build
         uint32_t currentSize = static_cast<uint32_t>(types_.size());
-        uint32_t replayCount = 0;
-        for (uint32_t i = snapSize; i < currentSize; i++) {
+        uint32_t replayCount = processed - snapSize;
+        for (uint32_t i = processed; i < currentSize; i++) {
             if (types_[i] == 0) continue;
             if (options_.enablePinyinInitials) {
                 while (pinyinInitialsPool_.entryCount() < i) {
@@ -256,29 +255,10 @@ void SearchEngine::completePhase2() {
             // Add trigrams for this record
             addTrigramsForRecord(i, namePool_.data(i), namePool_.length(i));
             addPinyinInitialsForRecord(i);
-            if (options_.enablePathTrigramIndex && i < pathIndices_.size()) {
-                uint32_t pIdx = pathIndices_[i];
-                if (pIdx >= pathIdxToRecords_.size()) {
-                    ensurePathTrigramsForPathIdx(pIdx);
-                }
-            }
-            addPathTrigramsForRecord(i);
             addExtensionForRecord(i);
             addCJKBigramsForRecord(i, namePool_.data(i), namePool_.length(i));
             addToRecentCache(i, static_cast<time_t>(modTimes_[i]));
             replayCount++;
-        }
-
-        // Replay tombstones: records that were live in snapshot but deleted during build
-        for (uint32_t i = 0; i < snapSize; i++) {
-            if (i >= types_.size()) break;
-            if (snapTypes[i] != 0 && types_[i] == 0) {
-                // Was live in snapshot, now tombstoned — trigram was built, need to remove
-                // The trigram entry points at index i which is now tombstoned.
-                // Query-time type==0 check will filter it, but we can clean up explicitly.
-                removeTrigramsForRecord(i);  // Safe: namePool_[i] is tombstoned, this is a no-op
-                removePinyinInitialsForRecord(i);
-            }
         }
 
         phase2Pending_.store(false, std::memory_order_release);

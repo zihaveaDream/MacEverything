@@ -1,4 +1,6 @@
+#include "IndexDurability.h"
 #include "VolumeIndexManager.h"
+#include "SubtreeRecords.h"
 #include "Logger.h"
 #import <Foundation/Foundation.h>
 #include <CoreServices/CoreServices.h>
@@ -12,7 +14,7 @@
 #include <future>
 #include <map>
 #include <set>
-#include <unordered_set>
+#include <unordered_map>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -149,6 +151,7 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
         std::string previousMountPath;
         std::set<std::string> mountAliases;
         uint64_t cursor = 0;
+        bool missingLog = false;
         bool initialized = false;
         bool replayFailed = false;
         std::set<std::string> pendingRepairs;
@@ -235,6 +238,8 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
         // Config changes never invalidate an offline archive. An online disk is
         // reconciled conservatively after loading the durable records.
         e->cursor = e->persistence->load();
+        struct stat log {};
+        e->missingLog = stat((base + ".wal").c_str(), &log) != 0 || log.st_size < 8;
         e->persistence->attachWAL();
         entries[e->info.id] = e;
         return e;
@@ -268,8 +273,11 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
             }
             // Catalog cursor advances only after fsync of all preceding WAL
             // changes, so it also covers idle history replay with an empty WAL.
-            e->cursor = std::max(e->cursor, [row[@"cursor"] unsignedLongLongValue]);
-            if (row[@"recordCount"] && [row[@"recordCount"] unsignedIntValue] != e->engine->liveRecordCount()) {
+            const uint64_t catalogCursor = [row[@"cursor"] unsignedLongLongValue];
+            const bool lostUpdates = e->missingLog && catalogCursor > e->cursor;
+            e->cursor = std::max(e->cursor, catalogCursor);
+            if (lostUpdates || e->persistence->needsReconciliation() ||
+                (row[@"recordCount"] && [row[@"recordCount"] unsignedIntValue] != e->engine->liveRecordCount())) {
                 e->initialized = false; e->cursor = 0;
             }
             if (!e->previousMountPath.empty() && remap(*e, e->previousMountPath, e->info.mountPath) && durableWAL(*e))
@@ -308,23 +316,22 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
         return ok;
     }
     bool durableWAL(Entry& e) {
-        int fd = open(e.persistence->activeWALPath().c_str(), O_RDONLY);
-        if (fd < 0) return false;
-        bool ok = fsync(fd) == 0;
-        close(fd);
-        return ok;
+        return IndexDurability::sync(*e.persistence);
     }
-    void checkpoint(Entry& e, bool force) {
+    bool checkpoint(Entry& e, bool force) {
         IndexMetadata metadata;
         metadata.lastEventId = e.cursor;
         metadata.extra["volume_uuid"] = e.info.id;
         metadata.extra["mount_path"] = e.info.mountPath;
-        // Bound the WAL well below its hard limit, including long-path batches.
-        struct stat st {};
-        bool large = stat(e.persistence->activeWALPath().c_str(), &st) == 0 && st.st_size > 8 * 1024 * 1024;
         struct stat base {};
         const bool missingBase = stat((e.directory + "/index.v6").c_str(), &base) != 0;
-        if (force || large || missingBase) e.persistence->flush(metadata, true);
+        const bool ok = force || missingBase ? IndexDurability::commit(*e.persistence, metadata)
+                                             : IndexDurability::flushIfLarge(*e.persistence, metadata);
+        if (!ok) {
+            e.replayFailed = true;
+            e.initialized = false;
+        }
+        return ok;
     }
     std::string mappedPath(const Entry& e, const std::string& path) const {
         if (within(e.info.mountPath, path)) return path;
@@ -394,18 +401,11 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
         if (!config.includeSystem && relative.find("/Library/Caches/") != std::string::npos) return false;
         return true;
     }
-    bool unchanged(Entry& e, const std::string& path, const FileRecord& fresh) {
-        const auto index = e.engine->indexForPath(path);
-        if (index == UINT32_MAX) return false;
-        bool same = false;
-        e.engine->forEachRecordInRange(index, 1, [&](uint32_t, const FileRecord& old, const std::string&) { same = equivalent(old, fresh); });
-        return same;
-    }
     void apply(Entry& e, std::vector<SearchEngine::MutationOp>& ops) {
         if (ops.empty()) return;
         e.engine->batchMutate(std::move(ops));
         ops.clear();
-        checkpoint(e, false);
+        if (!IndexDurability::needsRecovery(*e.persistence)) checkpoint(e, false);
     }
     void repairLater(Entry& e, const std::string& path) {
         if (!within(e.info.mountPath, path)) return;
@@ -416,7 +416,11 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
         e.pendingRepairs.insert(path);
     }
     bool reconcile(Entry& e, const std::string& root) {
-        if (!mounted(e) || !within(e.info.mountPath, root)) return false;
+        if (!mounted(e) || !within(e.info.mountPath, root)) {
+            e.replayFailed = true;
+            repairLater(e, root);
+            return false;
+        }
         struct stat before {};
         if (lstat(root.c_str(), &before) != 0 || !S_ISDIR(before.st_mode) || before.st_dev != e.device) {
             repairLater(e, root); return false;
@@ -440,7 +444,12 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
             std::lock_guard<std::mutex> lock(mutex); activeScanner.reset();
         }
         struct stat after {};
-        if (scanner->isCancelled() || !mounted(e) || lstat(root.c_str(), &after) != 0 || after.st_dev != before.st_dev || after.st_ino != before.st_ino) return false;
+        if (scanner->isCancelled() || !mounted(e) || lstat(root.c_str(), &after) != 0 ||
+            after.st_dev != before.st_dev || after.st_ino != before.st_ino) {
+            e.replayFailed = true;
+            repairLater(e, root);
+            return false;
+        }
         const bool complete = scanner->getStats().errorCount.load() == 0;
         for (auto it = e.pendingRepairs.begin(); it != e.pendingRepairs.end();) {
             if (within(root, *it)) it = e.pendingRepairs.erase(it); else ++it;
@@ -454,38 +463,57 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
             // snapshot. Logging millions of individual inserts would overflow
             // the WAL and repeatedly rewrite the growing base file.
             e.engine->loadRecords(std::move(records));
-            checkpoint(e, true);
-            return complete;
+            return (IndexDurability::needsRecovery(*e.persistence) || checkpoint(e, true)) && complete;
         }
-        std::unordered_set<std::string> found;
-        found.reserve(records.size());
-        std::vector<SearchEngine::MutationOp> ops;
-        for (auto& record : records) {
-            auto path = SearchEngine::makeFullPath(record.path, record.name);
-            if (!allowed(e, path)) continue;
-            found.insert(path);
-            if (!unchanged(e, path, record)) ops.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record)});
-            if (ops.size() >= 2048) apply(e, ops);
+        std::unordered_map<std::string, size_t> fresh;
+        fresh.reserve(records.size());
+        for (size_t i = 0; i < records.size(); ++i) {
+            auto path = SearchEngine::makeFullPath(records[i].path, records[i].name);
+            if (allowed(e, path)) fresh.emplace(std::move(path), i);
         }
-        apply(e, ops);
-        // A failed subtree retains all its old records. Successful sibling
-        // directories can still remove files known to have disappeared.
+        // Preserve scan order for upserts. Retire missing spellings before
+        // adding replacements so a case-only rename keeps the new winner.
+        std::vector<bool> unchangedRows(records.size());
         std::vector<std::string> removals;
-        uint32_t count = e.engine->recordCount();
-        for (uint32_t start = 0; start < count && !stopping; start += 4096) {
-            e.engine->forEachRecordInRange(start, 4096, [&](uint32_t, const FileRecord& old, const std::string&) {
-                if (!old.type) return;
-                auto path = SearchEngine::makeFullPath(old.path, old.name);
-                if (!within(root, path) || found.count(path) || path == root) return;
-                if (scanner->wasPathScannedSuccessfully(path)) removals.push_back(std::move(path));
-            });
+        bool stable = SubtreeRecords::visit(*e.engine, {root}, [&](uint32_t, const FileRecord& old) {
+            if (stopping) return false;
+            auto path = SearchEngine::makeFullPath(old.path, old.name);
+            auto it = fresh.find(path);
+            if (it != fresh.end()) {
+                unchangedRows[it->second] = equivalent(old, records[it->second]);
+            } else if (scanner->wasPathScannedSuccessfully(path)) {
+                removals.push_back(std::move(path));
+            }
+            return true;
+        });
+        auto sameRoot = [&] {
+            struct stat current {};
+            return !stopping && lstat(root.c_str(), &current) == 0 &&
+                current.st_dev == before.st_dev && current.st_ino == before.st_ino;
+        };
+        if (!stable || !sameRoot() || !mounted(e)) {
+            repairLater(e, root);
+            return false;
         }
-        if (!mounted(e)) return false;
+        std::vector<SearchEngine::MutationOp> ops;
+        auto submit = [&] {
+            if (!sameRoot()) { repairLater(e, root); return false; }
+            apply(e, ops);
+            return true;
+        };
         for (auto& path : removals) {
             ops.push_back({SearchEngine::MutationOp::REMOVE, std::move(path), {}});
-            if (ops.size() >= 2048) apply(e, ops);
+            if (ops.size() >= 2048 && !submit()) return false;
         }
-        apply(e, ops);
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (unchangedRows[i]) continue;
+            auto path = SearchEngine::makeFullPath(records[i].path, records[i].name);
+            const auto it = fresh.find(path);
+            if (it == fresh.end() || it->second != i) continue;
+            ops.push_back({SearchEngine::MutationOp::UPDATE, std::move(path), std::move(records[i])});
+            if (ops.size() >= 2048 && !submit()) return false;
+        }
+        if (!submit()) return false;
         return complete;
     }
     bool remap(Entry& e, const std::string& oldRoot, const std::string& newRoot) {
@@ -581,14 +609,34 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
         if (it == entries.end()) return;
         auto& e = *it->second;
         if (generation != e.generation || !e.info.online || !mounted(e)) return;
+        // A final unmount flag invalidates earlier ENOENT observations in
+        // the same batch. Retain the old cursor and recover on reconnect.
+        if (std::any_of(batch.begin(), batch.end(), [](const Event& event) {
+            return event.flags & kFSEventStreamEventFlagUnmount;
+        })) {
+            e.replayFailed = true;
+            for (const auto& root : roots(e)) repairLater(e, root);
+            saveCatalog();
+            return;
+        }
         bool ok = !e.replayFailed;
         uint64_t cursor = e.cursor;
         bool historyDone = false;
         std::set<std::string> rescans;
         std::vector<SearchEngine::MutationOp> ops;
+        auto removeTree = [&](const std::string& path) {
+            if (!mounted(e) || !IndexDurability::removeDirectory(*e.persistence, normalized(path))) {
+                repairLater(e, std::filesystem::path(path).parent_path().string());
+                e.replayFailed = true;
+                ok = false;
+            }
+        };
         for (const auto& event : batch) {
+            if (event.flags & kFSEventStreamEventFlagEventIdsWrapped) {
+                cursor = 0;
+                for (const auto& root : roots(e)) rescans.insert(root);
+            }
             cursor = std::max(cursor, event.id);
-            if (event.flags & kFSEventStreamEventFlagUnmount) { ok = false; continue; }
             if (event.flags & kFSEventStreamEventFlagHistoryDone) { historyDone = true; continue; }
             auto path = absoluteEventPath(e, event.path);
             if (path.empty()) continue;
@@ -600,17 +648,27 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
                 } else {
                     for (const auto& root : roots(e)) {
                         if (within(path, root)) rescans.insert(root);
-                        else if (within(root, path) && allowed(e, path)) rescans.insert(path);
+                        else if (within(root, path) && allowed(e, path)) {
+                            if (!config.includeAppBundleContents && appBundle(path))
+                                rescans.insert(std::filesystem::path(path).parent_path().string());
+                            else
+                                rescans.insert(path);
+                        }
                     }
                 }
                 continue;
             }
             if (!allowed(e, path) || path == e.info.mountPath) continue;
+            const auto old = SubtreeRecords::lookup(*e.engine, path).second;
+            const bool wasDirectory = old.type == 2 || old.type == 5;
             struct stat st {};
             if (lstat(path.c_str(), &st) == 0) {
                 if (st.st_dev != e.device) continue;
                 auto record = fromStat(path, st);
-                if (!unchanged(e, path, record)) ops.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record)});
+                if (wasDirectory && !S_ISDIR(st.st_mode))
+                    removeTree(SearchEngine::makeFullPath(old.path, old.name));
+                if (!old.type || !equivalent(old, record))
+                    ops.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record)});
                 if (S_ISDIR(st.st_mode) && (event.flags & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed)) &&
                     (config.includeAppBundleContents || !appBundle(path))) rescans.insert(path);
             } else if (errno == ENOENT || errno == ENOTDIR) {
@@ -618,9 +676,15 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
                     // Removing a directory also removes its cached descendants.
                     // Treat flags as hints: a coalesced remove+create must keep
                     // the file currently present on disk.
-                    ops.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
-                    if (event.flags & kFSEventStreamEventFlagItemIsDir) e.engine->removeByPathPrefix(path + "/");
-                } else ok = false;
+                    if (wasDirectory || (event.flags & kFSEventStreamEventFlagItemIsDir))
+                        removeTree(path);
+                    else if (old.type && SearchEngine::makeFullPath(old.path, old.name) == path)
+                        ops.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
+                } else {
+                    repairLater(e, std::filesystem::path(path).parent_path().string());
+                    e.replayFailed = true;
+                    ok = false;
+                }
             } else {
                 repairLater(e, std::filesystem::path(path).parent_path().string());
                 ok = false;
@@ -629,21 +693,19 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
         }
         if (!mounted(e)) return;
         apply(e, ops);
-        std::vector<std::string> minimal;
-        for (const auto& path : rescans) {
-            bool covered = false;
-            for (const auto& parent : minimal) if (within(parent, path)) covered = true;
-            if (!covered) minimal.push_back(path);
-        }
+        auto minimal = minimizeRescanPaths({rescans.begin(), rescans.end()});
         if (!minimal.empty()) { e.info.syncing = true; publish(); }
         for (const auto& path : minimal) if (!reconcile(e, path)) ok = false;
         const auto previousCursor = e.cursor;
-        if ((ok || !e.pendingRepairs.empty()) && mounted(e) && durableWAL(e)) e.cursor = cursor;
+        if (!e.replayFailed && (ok || !e.pendingRepairs.empty()) && mounted(e) && durableWAL(e))
+            e.cursor = cursor;
         else e.replayFailed = true; // Never checkpoint beyond unrecorded work.
         if (historyDone || !minimal.empty()) e.info.syncing = false;
         if (historyDone && !config.realtimeMonitoring) stopStream(e);
-        checkpoint(e, false);
-        if (!saveCatalog()) e.cursor = previousCursor;
+        if (!checkpoint(e, false) || !saveCatalog()) {
+            e.cursor = previousCursor;
+            e.replayFailed = true;
+        }
         publish();
     }
     void refresh() {
@@ -715,7 +777,7 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
             if (full || !watching) {
                 bool complete = true;
                 for (const auto& root : roots(*e)) if (!reconcile(*e, root)) complete = false;
-                if (mounted(*e) && (complete || !e->pendingRepairs.empty())) {
+                if (!e->replayFailed && mounted(*e) && (complete || !e->pendingRepairs.empty())) {
                     if (complete && e->signature != wantedSignature) {
                         std::vector<std::string> excludedRecords;
                         const auto total = e->engine->recordCount();
@@ -733,10 +795,20 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
                         }
                         apply(*e, ops);
                     }
-                    e->initialized = true;
-                    e->signature = wantedSignature;
-                    e->journalUUID = journalUUID;
-                    if (durableWAL(*e)) e->cursor = baseline;
+                    bool ready = !e->replayFailed;
+                    if (IndexDurability::needsRecovery(*e->persistence)) {
+                        IndexMetadata metadata;
+                        metadata.extra["volume_uuid"] = e->info.id;
+                        metadata.extra["mount_path"] = e->info.mountPath;
+                        ready = ready && complete && IndexDurability::recoverAfterReconciliation(
+                            *e->persistence, metadata, [&] { return mounted(*e); });
+                    }
+                    if (ready && durableWAL(*e) && mounted(*e)) {
+                        e->initialized = true;
+                        e->signature = wantedSignature;
+                        e->journalUUID = journalUUID;
+                        e->cursor = baseline;
+                    } else { e->initialized = false; e->replayFailed = true; }
                 } else {
                     e->replayFailed = true;
                     e->initialized = false;
@@ -749,9 +821,11 @@ struct VolumeIndexManager::State : std::enable_shared_from_this<VolumeIndexManag
             }
             // Even with monitoring disabled, replay missed changes before
             // stopping the stream at HistoryDone.
-            checkpoint(*e, false);
-            durableWAL(*e);
-            saveCatalog();
+            if (!checkpoint(*e, false) || !durableWAL(*e) || !saveCatalog()) {
+                e->initialized = false;
+                e->replayFailed = true;
+                e->cursor = 0;
+            }
             publish();
         }
         for (auto& pair : entries) {

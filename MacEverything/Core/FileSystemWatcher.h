@@ -79,6 +79,10 @@ public:
     void setExclusionPaths(std::vector<std::string> paths);
 
 private:
+    friend class ServiceEngine;
+    void beginEventEpoch(uint64_t cursor) {
+        lastEventId_.store(cursor, std::memory_order_release);
+    }
     std::string label_;
     FSEventStreamRef stream_ = nullptr;
     dispatch_queue_t queue_ = nullptr;

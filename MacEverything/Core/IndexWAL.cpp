@@ -1,19 +1,68 @@
+#include "CollectorMetrics.h"
 #include "IndexWAL.h"
 #include "Logger.h"
 #include <cstring>
 #include <unistd.h>
 #include <array>
+#include <cerrno>
+#include <sys/stat.h>
 
 // ── CRC32 (ISO 3309 / zlib polynomial 0xEDB88320) ──
-// Uses ARM CRC32 hardware instructions on Apple Silicon (~15 GB/s),
-// falls back to slicing-by-4 software table on other architectures (~2 GB/s).
+// Uses ARM CRC32 hardware instructions on Apple Silicon and a slicing-by-4
+// software table on other architectures.
 
 #if defined(__aarch64__) && defined(__APPLE__)
 #include <arm_acle.h>
 
-uint32_t IndexWAL::crc32(const void* data, size_t len) {
+namespace {
+constexpr size_t kLaneBytes = 1024;
+constexpr size_t kLanes = 4;
+
+// Advancing the raw CRC by one lane of zero bytes is linear over XOR.
+// Compute the result for each input bit, then group the bits by byte so
+// each lane merge takes four lookups. No initialization on the first save.
+constexpr auto makeCRCShiftTable() {
+    std::array<std::array<uint32_t, 256>, 4> table{};
+    auto shiftBit = [](uint32_t crc) { return (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0u); };
+    uint32_t basis = 1u << 31;
+    for (size_t i = 0; i < kLaneBytes * 8; ++i) basis = shiftBit(basis);
+    for (int bit = 31; bit >= 0; --bit) {
+        for (unsigned value = 0; value < 256; ++value)
+            if (value & (1u << (bit % 8))) table[bit / 8][value] ^= basis;
+        basis = shiftBit(basis);
+    }
+    return table;
+}
+
+uint32_t shiftCRCByLane(uint32_t crc) {
+    static constexpr auto table = makeCRCShiftTable();
+    return table[0][crc & 0xFF] ^ table[1][(crc >> 8) & 0xFF] ^
+           table[2][(crc >> 16) & 0xFF] ^ table[3][crc >> 24];
+}
+} // namespace
+
+uint32_t IndexWAL::extendCRC32(uint32_t previous, const void* data, size_t len) {
     auto* p = static_cast<const uint8_t*>(data);
-    uint32_t crc = 0xFFFFFFFF;
+    uint32_t crc = previous ^ 0xFFFFFFFF;
+
+    // Interleave independent hardware CRC chains for large v6 sections.
+    // Only the first lane inherits the incoming CRC. Fold in the zero-seeded
+    // lanes in file order before continuing with the tail or next block.
+    while (len >= kLanes * kLaneBytes) {
+        uint32_t sums[kLanes] = {crc};
+        for (size_t offset = 0; offset < kLaneBytes; offset += sizeof(uint64_t)) {
+            for (size_t lane = 0; lane < kLanes; ++lane) {
+                uint64_t word;
+                memcpy(&word, p + lane * kLaneBytes + offset, sizeof(word));
+                sums[lane] = __crc32d(sums[lane], word);
+            }
+        }
+        crc = sums[0];
+        for (size_t lane = 1; lane < kLanes; ++lane)
+            crc = shiftCRCByLane(crc) ^ sums[lane];
+        p += kLanes * kLaneBytes;
+        len -= kLanes * kLaneBytes;
+    }
 
     // Process 8 bytes at a time using hardware CRC32 (ISO polynomial)
     while (len >= 8) {
@@ -63,10 +112,10 @@ static const std::array<std::array<uint32_t, 256>, 4>& getCRC32Tables() {
     return tables;
 }
 
-uint32_t IndexWAL::crc32(const void* data, size_t len) {
-    auto tables = getCRC32Tables();
+uint32_t IndexWAL::extendCRC32(uint32_t previous, const void* data, size_t len) {
+    const auto& tables = getCRC32Tables();
     auto* p = static_cast<const uint8_t*>(data);
-    uint32_t crc = 0xFFFFFFFF;
+    uint32_t crc = previous ^ 0xFFFFFFFF;
 
     // Process 4 bytes at a time
     while (len >= 4) {
@@ -90,6 +139,10 @@ uint32_t IndexWAL::crc32(const void* data, size_t len) {
 
 #endif
 
+uint32_t IndexWAL::crc32(const void* data, size_t len) {
+    return extendCRC32(0, data, len);
+}
+
 IndexWAL::~IndexWAL() {
     close();
 }
@@ -103,17 +156,27 @@ bool IndexWAL::open(const std::string& walPath) {
     if (!file_) return false;
 
     // H-3: Write magic+version header if this is a new (empty) file
-    long pos = ftell(file_);
+    const long pos = fseek(file_, 0, SEEK_END) == 0 ? ftell(file_) : -1;
+    if (pos < 0) {
+        fclose(file_);
+        file_ = nullptr;
+        return false;
+    }
+    failed_ = false;
+    // A recovered segment may still have data in the OS cache after a
+    // process crash. Its first explicit barrier must cover prior entries.
+    headerPending_ = pos != 2 * sizeof(uint32_t);
+    unflushedCount_ = 0;
+    dirty_.store(false, std::memory_order_relaxed);
     if (pos == 0) {
         uint32_t magic = kMagic;
         uint32_t version = kVersion;
         if (fwrite(&magic, sizeof(uint32_t), 1, file_) != 1 ||
-            fwrite(&version, sizeof(uint32_t), 1, file_) != 1) {
+            fwrite(&version, sizeof(uint32_t), 1, file_) != 1 || fflush(file_) != 0) {
             fclose(file_);
             file_ = nullptr;
             return false;
         }
-        fflush(file_);
         currentSize_ = 2 * sizeof(uint32_t); // header: magic + version
     } else {
         currentSize_ = static_cast<size_t>(pos);
@@ -125,15 +188,23 @@ bool IndexWAL::open(const std::string& walPath) {
 
 bool IndexWAL::append(WALOp op, const std::string& fullPath, const FileRecord& record) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!file_) return false;
+    if (!file_ || failed_) return false;
+    const bool withRecord = op == WALOp::Add || op == WALOp::Update;
+    if ((!withRecord && op != WALOp::Remove) || fullPath.size() > 65536 ||
+        (withRecord && (record.name.size() > 65536 || record.path.size() > 65536)))
+        return failUnlocked("invalid WAL entry");
 
-    // H-6: Check WAL file size limit before writing
-    if (currentSize_ >= kMaxWALSize) {
-        return false;
-    }
+    // Account for the CRC and every field before extending the segment.
+    constexpr size_t recordBytes = 2 * sizeof(uint32_t) + sizeof(uint8_t) +
+        2 * sizeof(uint64_t) + 3 * sizeof(int64_t) + sizeof(int32_t);
+    const size_t bytes = sizeof(uint8_t) + 2 * sizeof(uint32_t) + fullPath.size() +
+        (withRecord ? recordBytes + record.name.size() + record.path.size() : 0);
+    if (currentSize_ > kMaxWALSize || bytes > kMaxWALSize - currentSize_)
+        return failUnlocked("WAL segment capacity exceeded");
 
-    // Build entry into a buffer for CRC32 computation
-    std::string buf;
+    auto& buf = buffer_;
+    buf.clear();
+    buf.reserve(bytes);
     uint8_t opByte = static_cast<uint8_t>(op);
     buf.append(reinterpret_cast<const char*>(&opByte), 1);
 
@@ -163,135 +234,190 @@ bool IndexWAL::append(WALOp op, const std::string& fullPath, const FileRecord& r
         buf.append(reinterpret_cast<const char*>(&access), sizeof(int64_t));
     }
 
-    // Write entry + CRC32
-    if (fwrite(buf.data(), 1, buf.size(), file_) != buf.size()) return false;
-    uint32_t checksum = crc32(buf.data(), buf.size());
-    if (fwrite(&checksum, sizeof(uint32_t), 1, file_) != 1) return false;
-
-    currentSize_ += buf.size() + sizeof(uint32_t);
-
-    entryCount_++;
-    unflushedCount_++;
+    const uint32_t checksum = crc32(buf.data(), buf.size());
+    buf.append(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+    if (fwrite(buf.data(), 1, buf.size(), file_) != buf.size() || ferror(file_))
+        return failUnlocked("write");
+    currentSize_ += buf.size();
+    ME_COUNT(wal_entries, 1);
+    ME_COUNT(wal_bytes, buf.size());
+    ++entryCount_;
+    ++unflushedCount_;
     dirty_.store(true, std::memory_order_relaxed);
 
-    if (!bufferedWrites_) {
-        if (fflush(file_) != 0) {
-            LOG_ERROR("IndexWAL", "fflush failed for " << path_);
-        }
-        // Batch fsync: only fsync every syncInterval_ entries.
-        if (syncInterval_ > 0 && unflushedCount_ >= syncInterval_) {
-            if (fsync(fileno(file_)) == 0) unflushedCount_ = 0;
-            else LOG_ERROR("IndexWAL", "fsync failed for " << path_);
-        }
-    }
+    if (bufferedWrites_) return true; // bounded startup, explicit end-of-replay barrier
+    if (syncInterval_ && unflushedCount_ >= syncInterval_) return flushUnlocked(true);
+    return inBatch_ || flushUnlocked(false);
+}
 
-    return true;
+IndexWAL::Batch::Batch(IndexWAL* wal) : wal_(wal) {
+    if (!wal_) return;
+    std::lock_guard<std::mutex> lock(wal_->mutex_);
+    wal_->inBatch_ = true;
+}
+
+IndexWAL::Batch::~Batch() {
+    if (!wal_) return;
+    std::lock_guard<std::mutex> lock(wal_->mutex_);
+    wal_->inBatch_ = false;
+    if (!wal_->bufferedWrites_ && wal_->unflushedCount_) wal_->flushUnlocked(false);
 }
 
 std::vector<WALEntry> IndexWAL::readAll(const std::string& walPath) {
-    std::vector<WALEntry> entries;
+    ReadState state;
+    return readChecked(walPath, state);
+}
 
+bool IndexWAL::ReadState::unchanged(const std::string& path) const {
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0) return missing && errno == ENOENT;
+    return !missing && S_ISREG(st.st_mode) && st.st_dev == device && st.st_ino == inode &&
+        st.st_size == length && st.st_mtimespec.tv_sec == modified.tv_sec &&
+        st.st_mtimespec.tv_nsec == modified.tv_nsec;
+}
+
+std::vector<WALEntry> IndexWAL::readChecked(const std::string& walPath, ReadState& state) {
+    std::vector<WALEntry> entries;
+    state = {};
+    struct stat st {};
+    if (lstat(walPath.c_str(), &st) != 0) {
+        state.complete = state.missing = errno == ENOENT;
+        return entries;
+    }
+    state.directory = S_ISDIR(st.st_mode);
+    if (!S_ISREG(st.st_mode)) return entries;
     FILE* f = fopen(walPath.c_str(), "rb");
     if (!f) return entries;
-
-    // H-3: Verify magic+version header
-    uint32_t magic = 0, version = 0;
-    if (fread(&magic, sizeof(uint32_t), 1, f) != 1 ||
-        fread(&version, sizeof(uint32_t), 1, f) != 1 ||
-        magic != kMagic || version != kVersion) {
-        // Legacy WAL without header — try reading from the beginning
-        fseek(f, 0, SEEK_SET);
+    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        return entries;
+    }
+    state.device = st.st_dev;
+    state.inode = st.st_ino;
+    state.length = st.st_size;
+    state.modified = st.st_mtimespec;
+    constexpr uint32_t header[] = {kMagic, kVersion};
+    uint32_t actual[2] {};
+    const size_t bytes = fread(actual, 1, sizeof(actual), f);
+    if (bytes != sizeof(header) || memcmp(actual, header, sizeof(header)) != 0) {
+        if (ferror(f)) {
+            fclose(f);
+            return entries;
+        }
+        if (memcmp(actual, header, bytes) == 0) {
+            // An interrupted header write, including an empty newly-created segment.
+            state.damagedTail = fclose(f) == 0;
+            return entries;
+        }
+        // Legacy headerless logs start directly with an operation.
+        const auto first = *reinterpret_cast<const uint8_t*>(actual);
+        if (first < 1 || first > 3 || fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            return entries;
+        }
     }
 
+    // Hash exactly the bytes read during decoding. Reuse one bounded scratch
+    // buffer instead of seeking backwards and rereading each entry.
+    std::string raw;
+    auto read = [&](void* data, size_t bytes) {
+        if (!bytes) return true;
+        if (fread(data, 1, bytes, f) != bytes) return false;
+        raw.append(static_cast<const char*>(data), bytes);
+        return true;
+    };
+    auto field = [&](auto& value) { return read(&value, sizeof(value)); };
+    auto string = [&](std::string& value) {
+        uint32_t length;
+        if (!field(length) || length > 65536) return false;
+        value.resize(length);
+        return read(value.data(), length);
+    };
     while (true) {
-        // Record the start position to re-read the raw bytes for CRC verification
-        long startPos = ftell(f);
-        if (startPos < 0) break;
-
+        raw.clear();
         WALEntry entry;
-
-        uint8_t opByte;
-        if (fread(&opByte, 1, 1, f) != 1) break;
-        if (opByte < 1 || opByte > 3) break; // invalid op
-        entry.op = static_cast<WALOp>(opByte);
-
-        uint32_t pathLen;
-        if (fread(&pathLen, sizeof(uint32_t), 1, f) != 1) break;
-        if (pathLen > 65536) break; // sanity limit
-        entry.fullPath.resize(pathLen);
-        if (pathLen > 0 && fread(entry.fullPath.data(), 1, pathLen, f) != pathLen) break;
-
-        if (entry.op == WALOp::Add || entry.op == WALOp::Update) {
-            if (!readRecord(f, entry.record)) break;
-        }
-
-        // Read and verify CRC32
-        long endPos = ftell(f);
-        if (endPos < 0) break;
-        size_t entryLen = static_cast<size_t>(endPos - startPos);
-
-        uint32_t storedCRC;
-        if (fread(&storedCRC, sizeof(uint32_t), 1, f) != 1) break;
-
-        // Re-read entry bytes for CRC computation
-        std::vector<uint8_t> rawBuf(entryLen);
-        long afterCRC = ftell(f);
-        fseek(f, startPos, SEEK_SET);
-        if (fread(rawBuf.data(), 1, entryLen, f) != entryLen) break;
-        fseek(f, afterCRC, SEEK_SET);
-
-        uint32_t computedCRC = crc32(rawBuf.data(), rawBuf.size());
-        if (computedCRC != storedCRC) {
-            LOG_ERROR("IndexWAL", "CRC mismatch at offset " << startPos
-                      << ", recovered " << entries.size() << " entries");
+        uint8_t op;
+        if (!field(op)) {
+            state.complete = feof(f) && !ferror(f);
             break;
         }
-
+        if (op < 1 || op > 3 || !string(entry.fullPath)) break;
+        entry.op = static_cast<WALOp>(op);
+        if (entry.op != WALOp::Remove) {
+            auto& r = entry.record;
+            int64_t mod, birth, access;
+            if (!string(r.name) || !string(r.path) || !field(r.type) || !field(r.size) ||
+                !field(mod) || !field(r.inode) || !field(r.devId) || !field(birth) || !field(access))
+                break;
+            r.modTime = static_cast<time_t>(mod);
+            r.birthTime = static_cast<time_t>(birth);
+            r.accessTime = static_cast<time_t>(access);
+        }
+        uint32_t stored;
+        if (fread(&stored, sizeof(stored), 1, f) != 1 || crc32(raw.data(), raw.size()) != stored)
+            break;
         entries.push_back(std::move(entry));
     }
-
-    fclose(f);
+    // An I/O error or a future format cannot authorize retirement of this file.
+    state.damagedTail = !state.complete && !ferror(f);
+    if (fclose(f) != 0) state.complete = state.damagedTail = false;
+    if (!state.complete) LOG_ERROR("IndexWAL", "Invalid WAL tail after " << entries.size() << " valid entries");
     return entries;
 }
 
-void IndexWAL::sync() {
+bool IndexWAL::failUnlocked(const char* operation) {
+    if (!failed_) LOG_ERROR("IndexWAL", operation << " failed; segment closed to further appends");
+    failed_ = true;
+    return false;
+}
+
+bool IndexWAL::healthy() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (file_ && unflushedCount_ > 0) {
-        if (fflush(file_) != 0) {
-            LOG_ERROR("IndexWAL", "fflush failed for " << path_);
-            return;
-        }
-        if (fsync(fileno(file_)) == 0) unflushedCount_ = 0;
-        else LOG_ERROR("IndexWAL", "fsync failed for " << path_);
+    return file_ && !failed_;
+}
+
+bool IndexWAL::flushUnlocked(bool durable) {
+    if (!file_ || failed_) return false;
+    if (unflushedCount_ == 0 && !headerPending_) return true;
+    if (fflush(file_) != 0 || ferror(file_)) return failUnlocked("fflush");
+    if (durable) {
+        if (fsync(fileno(file_)) != 0) return failUnlocked("fsync");
+        unflushedCount_ = 0;
+        headerPending_ = false;
     }
+    return true;
+}
+
+bool IndexWAL::syncChecked(bool verifyPath) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!flushUnlocked(true)) return false;
+    if (!verifyPath) return true;
+    // A descriptor may still fsync after unlink/replacement. Only a segment
+    // discoverable by the next reader can justify an independent cursor.
+    struct stat current {}, named {};
+    if (fstat(fileno(file_), &current) || stat(path_.c_str(), &named) ||
+        current.st_dev != named.st_dev || current.st_ino != named.st_ino ||
+        current.st_size < 0 || static_cast<size_t>(current.st_size) != currentSize_)
+        return failUnlocked("verify durable WAL identity");
+    return true;
+}
+
+void IndexWAL::sync() {
+    syncChecked();
 }
 
 void IndexWAL::setBufferedWrites(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (bufferedWrites_ == enabled) return;
-    if (!enabled && file_ && unflushedCount_ > 0) {
-        if (fflush(file_) != 0) {
-            LOG_ERROR("IndexWAL", "fflush failed while ending buffered writes for " << path_);
-        } else if (fsync(fileno(file_)) == 0) {
-            unflushedCount_ = 0;
-        } else {
-            LOG_ERROR("IndexWAL", "fsync failed while ending buffered writes for " << path_);
-        }
-    }
+    if (!enabled) flushUnlocked(true);
     bufferedWrites_ = enabled;
 }
 
 void IndexWAL::close() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_) {
-        if (unflushedCount_ > 0) {
-            if (fflush(file_) == 0 && fsync(fileno(file_)) == 0) {
-                unflushedCount_ = 0;
-            } else {
-                LOG_ERROR("IndexWAL", "Unable to sync pending data while closing " << path_);
-            }
-        }
-        fclose(file_);
+        flushUnlocked(true);
+        if (fclose(file_) != 0) failUnlocked("close");
         file_ = nullptr;
     }
 }
@@ -312,57 +438,4 @@ void IndexWAL::closeAndDelete() {
 void IndexWAL::updatePath(const std::string& newPath) {
     std::lock_guard<std::mutex> lock(mutex_);
     path_ = newPath;
-}
-
-bool IndexWAL::writeRecord(FILE* f, const FileRecord& r) {
-    uint32_t nameLen = static_cast<uint32_t>(r.name.size());
-    if (fwrite(&nameLen, sizeof(uint32_t), 1, f) != 1) return false;
-    if (nameLen > 0 && fwrite(r.name.data(), 1, nameLen, f) != nameLen) return false;
-
-    uint32_t pathLen = static_cast<uint32_t>(r.path.size());
-    if (fwrite(&pathLen, sizeof(uint32_t), 1, f) != 1) return false;
-    if (pathLen > 0 && fwrite(r.path.data(), 1, pathLen, f) != pathLen) return false;
-
-    if (fwrite(&r.type, sizeof(uint8_t), 1, f) != 1) return false;
-    if (fwrite(&r.size, sizeof(uint64_t), 1, f) != 1) return false;
-    int64_t mod = static_cast<int64_t>(r.modTime);
-    if (fwrite(&mod, sizeof(int64_t), 1, f) != 1) return false;
-    if (fwrite(&r.inode, sizeof(uint64_t), 1, f) != 1) return false;
-    if (fwrite(&r.devId, sizeof(int32_t), 1, f) != 1) return false;
-    int64_t birth = static_cast<int64_t>(r.birthTime);
-    if (fwrite(&birth, sizeof(int64_t), 1, f) != 1) return false;
-    int64_t access = static_cast<int64_t>(r.accessTime);
-    if (fwrite(&access, sizeof(int64_t), 1, f) != 1) return false;
-
-    return true;
-}
-
-bool IndexWAL::readRecord(FILE* f, FileRecord& r) {
-    uint32_t nameLen;
-    if (fread(&nameLen, sizeof(uint32_t), 1, f) != 1) return false;
-    if (nameLen > 65536) return false;
-    r.name.resize(nameLen);
-    if (nameLen > 0 && fread(r.name.data(), 1, nameLen, f) != nameLen) return false;
-
-    uint32_t pathLen;
-    if (fread(&pathLen, sizeof(uint32_t), 1, f) != 1) return false;
-    if (pathLen > 65536) return false;
-    r.path.resize(pathLen);
-    if (pathLen > 0 && fread(r.path.data(), 1, pathLen, f) != pathLen) return false;
-
-    if (fread(&r.type, sizeof(uint8_t), 1, f) != 1) return false;
-    if (fread(&r.size, sizeof(uint64_t), 1, f) != 1) return false;
-    int64_t mod;
-    if (fread(&mod, sizeof(int64_t), 1, f) != 1) return false;
-    r.modTime = static_cast<time_t>(mod);
-    if (fread(&r.inode, sizeof(uint64_t), 1, f) != 1) return false;
-    if (fread(&r.devId, sizeof(int32_t), 1, f) != 1) return false;
-    int64_t birth;
-    if (fread(&birth, sizeof(int64_t), 1, f) != 1) return false;
-    r.birthTime = static_cast<time_t>(birth);
-    int64_t access;
-    if (fread(&access, sizeof(int64_t), 1, f) != 1) return false;
-    r.accessTime = static_cast<time_t>(access);
-
-    return true;
 }

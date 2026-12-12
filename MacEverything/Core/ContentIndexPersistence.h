@@ -121,6 +121,11 @@ private:
     std::string basePath_;
     std::string walPath_;
     std::mutex walMutex_;
+    std::mutex compactMutex_;
+    std::mutex queueMutex_;
+    uint64_t persistedRemap_ = 0;
+    bool recovering_ = false;
+    bool dirtyWithoutLog_ = false;
     dispatch_queue_t compactionQueue_ = nullptr;
     std::atomic<bool> compactionScheduled_{false};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);

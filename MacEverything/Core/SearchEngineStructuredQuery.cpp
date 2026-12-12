@@ -47,43 +47,28 @@ bool SearchEngine::pathSegmentsMatch(std::string_view dirPath,
                                      const std::vector<PathSegment>& segments) {
     if (segments.empty()) return true;
 
-    // Split dirPath into components by '/'
-    // dirPath is already lowercase (computed on-the-fly from pathPool_)
-    std::vector<std::string_view> components;
-    size_t start = 0;
-    for (size_t i = 0; i <= dirPath.size(); i++) {
-        if (i == dirPath.size() || dirPath[i] == '/') {
-            if (i > start) {
-                components.push_back(dirPath.substr(start, i - start));
-            }
-            start = i + 1;
+    // With a single slash-free substring, no hit can straddle a component.
+    const auto& last = segments.back();
+    if (segments.size() == 1 && last.kind == PathSegmentKind::SUBSTRING &&
+        !last.text.empty() && last.text.find('/') == std::string::npos)
+        return me::simdContains(dirPath.data(), dirPath.size(), last.text.data(), last.text.size());
+
+    // Walk components in the original right-to-left order, without allocating
+    // a vector per file. Empty components were ignored by the split operation.
+    size_t remaining = segments.size();
+    while (!dirPath.empty()) {
+        const auto slash = dirPath.rfind('/');
+        const auto component = slash == std::string_view::npos ? dirPath : dirPath.substr(slash + 1);
+        dirPath = slash == std::string_view::npos ? std::string_view{} : dirPath.substr(0, slash);
+        if (component.empty()) continue;
+        const auto& segment = segments[remaining - 1];
+        if (segmentTextMatches(component, segment.text, segment.kind)) {
+            if (--remaining == 0) return true;
+        } else if (remaining != segments.size() && segments[remaining].adjacentToNext) {
+            return false;
         }
     }
-
-    // Match segments right-to-left against path components
-    int segIdx = static_cast<int>(segments.size()) - 1;
-    int compIdx = static_cast<int>(components.size()) - 1;
-
-    while (segIdx >= 0 && compIdx >= 0) {
-        // Input is already lowercase — direct string_view find
-        if (segmentTextMatches(components[compIdx],
-                               segments[segIdx].text,
-                               segments[segIdx].kind)) {
-            segIdx--;
-            compIdx--;
-        } else {
-            if (segIdx < static_cast<int>(segments.size()) - 1 &&
-                segments[segIdx + 1].adjacentToNext == false) {
-                compIdx--;
-            } else if (segIdx == static_cast<int>(segments.size()) - 1) {
-                compIdx--;
-            } else {
-                return false;
-            }
-        }
-    }
-
-    return segIdx < 0;
+    return false;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,44 +1,100 @@
 #include "SearchEngine.h"
 #include "StringUtils.h"
 #include <algorithm>
+#include <cassert>
+#include <cctype>
+#include <dispatch/dispatch.h>
+#include <span>
+#include <thread>
 
 // ---------------------------------------------------------------------------
 // Trigram posting list intersection utilities
 // ---------------------------------------------------------------------------
 
+namespace {
+// Recheck membership in the same folded names used to build the postings.
+// Keep trigram false positives for the normal matcher, including repeated
+// trigrams. Longer names would initialize the worker's 2 MiB bitmap.
+bool intersectShortNames(std::vector<uint32_t>& ids, const StringPool& names,
+                         std::span<const Trigram> keys) {
+    for (auto id : ids) {
+        if (!names.isLive(id) || names.length(id) > 32) return false;
+    }
+    std::erase_if(ids, [&](uint32_t id) {
+        const auto grams = ContentIndex::extractTrigrams(names.str(id));
+        for (auto key : keys) {
+            if (std::find(grams.begin(), grams.end(), key) == grams.end()) return true;
+        }
+        return false;
+    });
+    return true;
+}
+
+// The output cursor cannot overtake the read cursor, so no second vector
+// is needed. Skip long runs in skewed lists, scan similar-sized lists once.
+std::vector<uint32_t> intersectOrdered(std::vector<const std::vector<uint32_t>*>& postings,
+                                       const StringPool* indexedNames = nullptr,
+                                       std::span<const Trigram> keys = {}) {
+    std::sort(postings.begin(), postings.end(),
+              [](auto a, auto b) { return a->size() < b->size(); });
+    auto result = *postings.front();
+    for (size_t i = 1; i < postings.size() && !result.empty(); ++i) {
+        const auto& other = *postings[i];
+        const bool skewed = other.size() / result.size() >= 32;
+        // A few short names cost less to check than many cold binary
+        // searches. The remaining lists are at least as long as this one.
+        if (indexedNames && skewed && result.size() <= 8 && postings.size() - i >= 4 &&
+            intersectShortNames(result, *indexedNames, keys)) break;
+
+        auto right = other.begin();
+        size_t kept = 0;
+        for (const auto id : result) {
+            if (right == other.end()) break;
+            if (*right < id) {
+                if (skewed) right = std::lower_bound(right, other.end(), id);
+                else while (right != other.end() && *right < id) ++right;
+                if (right == other.end()) break;
+            }
+            if (*right == id) {
+                result[kept++] = id;
+                ++right;
+            }
+        }
+        result.resize(kept);
+    }
+    return result;
+}
+}
+
 std::vector<uint32_t> SearchEngine::intersectPostingLists(
     const std::unordered_map<Trigram, std::vector<uint32_t>>& index,
     const std::string& keyword,
-    bool& allFound) {
+    bool& allFound, size_t universe, size_t* lowerBound, const StringPool* indexedNames) {
     allFound = true;
-    // extractTrigrams already returns deduplicated trigrams via thread_local bitmap
+    // extractTrigrams already returns deduplicated trigrams.
     auto keyTrigrams = ContentIndex::extractTrigrams(keyword);
     if (keyTrigrams.empty()) { allFound = false; return {}; }
 
     std::vector<const std::vector<uint32_t>*> postings;
+    postings.reserve(keyTrigrams.size());
     for (Trigram t : keyTrigrams) {
         auto it = index.find(t);
         if (it == index.end()) { allFound = false; return {}; }
         postings.push_back(&it->second);
     }
 
-    std::sort(postings.begin(), postings.end(),
-        [](const auto* a, const auto* b) { return a->size() < b->size(); });
-
-    std::vector<uint32_t> result;
-    result.reserve(postings[0]->size());
-    result.assign(postings[0]->begin(), postings[0]->end());
-
-    for (size_t i = 1; i < postings.size() && !result.empty(); i++) {
-        const auto& other = *postings[i];
-        std::vector<uint32_t> isect;
-        isect.reserve(std::min(result.size(), other.size()));
-        std::set_intersection(result.begin(), result.end(),
-                              other.begin(), other.end(),
-                              std::back_inserter(isect));
-        result = std::move(isect);
+    if (lowerBound) {
+        // An ID misses the intersection only if at least one list omits it.
+        // Even disjoint omissions may leave too many IDs for the index route.
+        size_t minimum = universe;
+        for (auto* list : postings) {
+            const size_t missing = universe - std::min(universe, list->size());
+            minimum -= std::min(minimum, missing);
+        }
+        *lowerBound = minimum;
+        if (minimum > universe / 10) return {};
     }
-    return result;
+    return intersectOrdered(postings, indexedNames, keyTrigrams);
 }
 
 std::vector<uint32_t> SearchEngine::intersectPostingListsMulti(
@@ -73,23 +129,7 @@ std::vector<uint32_t> SearchEngine::intersectPostingListsMulti(
         postings.push_back(&it->second);
     }
 
-    std::sort(postings.begin(), postings.end(),
-        [](const auto* a, const auto* b) { return a->size() < b->size(); });
-
-    std::vector<uint32_t> result;
-    result.reserve(postings[0]->size());
-    result.assign(postings[0]->begin(), postings[0]->end());
-
-    for (size_t i = 1; i < postings.size() && !result.empty(); i++) {
-        const auto& other = *postings[i];
-        std::vector<uint32_t> isect;
-        isect.reserve(std::min(result.size(), other.size()));
-        std::set_intersection(result.begin(), result.end(),
-                              other.begin(), other.end(),
-                              std::back_inserter(isect));
-        result = std::move(isect);
-    }
-    return result;
+    return intersectOrdered(postings);
 }
 
 std::vector<uint32_t> SearchEngine::unionPostingListsMulti(
@@ -121,53 +161,107 @@ std::vector<uint32_t> SearchEngine::unionPostingListsMulti(
 // Name trigram index build / add / remove
 // ---------------------------------------------------------------------------
 
+namespace {
+using TrigramIndex = std::unordered_map<Trigram, std::vector<uint32_t>>;
+
+// Bulk input is ordered by ID. Repeated trigrams from one string therefore
+// always refer to the last posting. This also avoids allocating a per-string
+// result buffer or a 2 MiB bitmap on each dispatch worker.
+void appendOrderedTrigrams(TrigramIndex& index, std::string_view text, uint32_t id) {
+    if (text.size() < 3) return;
+    auto fold = [](unsigned char byte) { return static_cast<uint8_t>(std::tolower(byte)); };
+    uint8_t a = fold(text[0]), b = fold(text[1]);
+    for (size_t i = 2; i < text.size(); ++i) {
+        const auto c = fold(text[i]);
+        auto& list = index[ContentIndex::makeTrigram(a, b, c)];
+        if (list.empty() || list.back() != id) list.push_back(id);
+        a = b;
+        b = c;
+    }
+}
+}
+
+SearchEngine::SecondaryIndices SearchEngine::buildSecondaryIndices(
+    const std::vector<uint8_t>& types, const StringPool& names,
+    const StringPool& originals, const StringPool& paths, bool allowParallel) const {
+    SecondaryIndices result;
+    // One owner per table. No per-shard dictionaries or extra copies at merge.
+    auto build = [&](size_t task) {
+        switch (task) {
+        case 0:
+            result.names = buildTrigramIndexFromData(types, names);
+            break;
+        case 1:
+            if (options_.enablePinyinInitials) {
+                result.initials = buildPinyinInitialsPoolFromData(originals);
+                result.pinyin = buildTrigramIndexFromData(types, result.initials);
+            }
+            break;
+        case 2:
+            if (options_.enablePathTrigramIndex)
+                result.paths = buildPathTrigramIndexFromData(paths);
+            result.extensions = buildExtensionIndexFromData(types, names);
+            break;
+        case 3:
+            result.bigrams = buildCJKBigramIndexFromData(types, names);
+            break;
+        }
+    };
+    // Let only one engine fan out at once when multiple volumes reconnect.
+    static std::atomic_flag parallelBuild;
+    constexpr size_t tasks = 4;
+    if (allowParallel && types.size() >= 4096 && std::thread::hardware_concurrency() >= tasks &&
+        !parallelBuild.test_and_set(std::memory_order_acquire)) {
+        dispatch_apply(tasks, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+                       ^(size_t task) { build(task); });
+        parallelBuild.clear(std::memory_order_release);
+    } else {
+        for (size_t i = 0; i < tasks; ++i) build(i);
+    }
+#if defined(DEBUG) || defined(ME_VALIDATE_POSTINGS)
+    auto verify = [](const auto& table) {
+        for (const auto& [key, ids] : table)
+            assert(std::adjacent_find(ids.begin(), ids.end(), std::greater_equal<uint32_t>{}) == ids.end());
+    };
+    verify(result.names);
+    verify(result.pinyin);
+    verify(result.paths);
+    verify(result.extensions);
+    verify(result.bigrams);
+#endif
+    return result;
+}
+
+void SearchEngine::installSecondaryIndices(SecondaryIndices&& indices) {
+    nameTrigramIndex_.swap(indices.names);
+    std::swap(pinyinInitialsPool_, indices.initials);
+    pinyinInitialsTrigramIndex_.swap(indices.pinyin);
+    pathTrigramIndex_.swap(indices.paths);
+    extensionIndex_.swap(indices.extensions);
+    cjkBigramIndex_.swap(indices.bigrams);
+}
+
 std::unordered_map<Trigram, std::vector<uint32_t>>
 SearchEngine::buildTrigramIndexFromData(const std::vector<uint8_t>& types,
                                         const StringPool& namePool) {
-    std::unordered_map<Trigram, std::vector<uint32_t>> index;
-    for (uint32_t i = 0; i < namePool.entryCount(); i++) {
-        if (types[i] == 0 || !namePool.isLive(i)) continue;
-        std::string_view sv = namePool.view(i);
-        auto trigrams = ContentIndex::extractTrigrams(std::string(sv));
-        std::sort(trigrams.begin(), trigrams.end());
-        trigrams.erase(std::unique(trigrams.begin(), trigrams.end()), trigrams.end());
-        for (Trigram t : trigrams) {
-            index[t].push_back(i);
-        }
-    }
-    for (auto& [trigram, list] : index) {
-        std::sort(list.begin(), list.end());
-    }
+    TrigramIndex index;
+    for (uint32_t i = 0; i < namePool.entryCount(); ++i)
+        if (types[i] != 0) appendOrderedTrigrams(index, namePool.view(i), i);
     return index;
-}
-
-void SearchEngine::buildTrigramIndex() {
-    nameTrigramIndex_ = buildTrigramIndexFromData(types_, namePool_);
 }
 
 StringPool SearchEngine::buildPinyinInitialsPoolFromData(const StringPool& origNamePool) {
     StringPool pool;
-    pool.reserve(origNamePool.rawSize(), origNamePool.entryCount());
+    const auto n = origNamePool.entryCount();
+    pool.reserve(origNamePool.rawSize(), n + std::min(n / 64, 2048u));
     for (uint32_t i = 0; i < origNamePool.entryCount(); i++) {
-        std::string key;
-        if (origNamePool.isLive(i)) {
-            key = me::mandarinInitialsKey(origNamePool.str(i));
-        }
-        pool.append(key);
+        const auto name = origNamePool.view(i);
+        if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return c >= 128; }))
+            pool.append(me::mandarinInitialsKey(std::string(name)));
+        else
+            pool.append("");
     }
     return pool;
-}
-
-void SearchEngine::buildPinyinInitialsPoolFromOrigNames() {
-    pinyinInitialsPool_ = buildPinyinInitialsPoolFromData(origNamePool_);
-}
-
-void SearchEngine::buildPinyinInitialsIndex() {
-    if (!options_.enablePinyinInitials) {
-        pinyinInitialsTrigramIndex_.clear();
-        return;
-    }
-    pinyinInitialsTrigramIndex_ = buildTrigramIndexFromData(types_, pinyinInitialsPool_);
 }
 
 void SearchEngine::addPinyinInitialsForRecord(uint32_t idx) {
@@ -274,8 +368,24 @@ SearchEngine::buildExtensionIndexFromData(const std::vector<uint8_t>& types,
     return index;
 }
 
-void SearchEngine::buildExtensionIndex() {
-    extensionIndex_ = buildExtensionIndexFromData(types_, namePool_);
+void SearchEngine::extendSecondaryIndices(SecondaryIndices& indices, uint32_t first,
+                                          const std::vector<SecondaryTail>& rows) const {
+    uint32_t id = first;
+    for (const auto& row : rows) {
+        if (options_.enablePinyinInitials) {
+            const auto key = me::mandarinInitialsKey(row.original);
+            indices.initials.append(key);
+            appendOrderedTrigrams(indices.pinyin, key, id);
+        }
+        if (row.live) {
+            appendOrderedTrigrams(indices.names, row.name, id);
+            auto ext = extractExtFromName(row.name.data(), row.name.size());
+            if (!ext.empty()) indices.extensions[ext].push_back(id);
+            for (const auto bg : extractCJKBigrams(row.name.data(), row.name.size()))
+                indices.bigrams[bg].push_back(id);
+        }
+        ++id;
+    }
 }
 
 void SearchEngine::addExtensionForRecord(uint32_t idx) {
@@ -313,16 +423,7 @@ SearchEngine::buildPathTrigramIndexFromData(const StringPool& pathPool) {
     std::unordered_map<Trigram, std::vector<uint32_t>> index;
     for (uint32_t pi = 0; pi < pathPool.entryCount(); pi++) {
         if (!pathPool.isLive(pi)) continue;
-        std::string lp = lowerPathStr(pathPool, pi);
-        auto trigrams = ContentIndex::extractTrigrams(lp);
-        std::sort(trigrams.begin(), trigrams.end());
-        trigrams.erase(std::unique(trigrams.begin(), trigrams.end()), trigrams.end());
-        for (Trigram t : trigrams) {
-            index[t].push_back(pi);
-        }
-    }
-    for (auto& [_, list] : index) {
-        std::sort(list.begin(), list.end());
+        appendOrderedTrigrams(index, lowerPathStr(pathPool, pi), pi);
     }
     return index;
 }
@@ -339,50 +440,77 @@ SearchEngine::buildPathIdxToRecordsFromData(const std::vector<uint8_t>& types,
             mapping[pi].push_back(static_cast<uint32_t>(i));
         }
     }
-    for (auto& list : mapping) {
-        std::sort(list.begin(), list.end());
-    }
+    // The scan emits each live ID once, in increasing order.
     return mapping;
 }
 
-void SearchEngine::buildPathTrigramIndex() {
-    if (!options_.enablePathTrigramIndex) {
-        pathTrigramIndex_.clear();
-        return;
+std::vector<uint32_t> SearchEngine::sortedDirectories(const StringPool& paths) {
+    std::vector<uint32_t> ids(paths.entryCount());
+    if (ids.empty()) return ids;
+    // Fold once per path, not once per comparison. Only IDs survive the build.
+    StringPool keys;
+    keys.reserve(paths.rawSize(), paths.entryCount());
+    for (uint32_t i = 0; i < ids.size(); ++i) {
+        ids[i] = i;
+        keys.append(directoryKey(paths, i));
     }
-    pathTrigramIndex_ = buildPathTrigramIndexFromData(pathPool_);
+    std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return keys.view(a) < keys.view(b); });
+    return ids;
+}
+
+void SearchEngine::appendDirectory(uint32_t pathIdx) {
+    directoryRuns_.push_back({pathIdx});
+    while (directoryRuns_.size() >= 2) {
+        auto& previous = directoryRuns_[directoryRuns_.size() - 2];
+        auto& current = directoryRuns_.back();
+        if (previous.size() > current.size()) break;
+        const auto split = previous.size();
+        previous.insert(previous.end(), current.begin(), current.end());
+        std::inplace_merge(previous.begin(), previous.begin() + split, previous.end(),
+            [&](uint32_t a, uint32_t b) {
+                return directoryKey(pathPool_, a) < directoryKey(pathPool_, b);
+            });
+        directoryRuns_.pop_back();
+    }
 }
 
 void SearchEngine::rebuildPathIdxToRecords() {
+    ++subtreeGeneration_;
+    mappedRecords_ = 0;
+    directoryRuns_.clear();
     if (!options_.enablePathTrigramIndex) {
         pathIdxToRecords_.clear();
         return;
     }
     pathIdxToRecords_ = buildPathIdxToRecordsFromData(types_, pathIndices_, pathPool_.entryCount());
+    for (const auto& list : pathIdxToRecords_) mappedRecords_ += list.size();
+    if (!pathIdxToRecords_.empty()) directoryRuns_.push_back(sortedDirectories(pathPool_));
 }
 
 void SearchEngine::addPathTrigramsForRecord(uint32_t idx) {
-    if (!options_.enablePathTrigramIndex) return;
-    if (idx >= pathIndices_.size()) return;
-    uint32_t pi = pathIndices_[idx];
-    // Ensure pathIdxToRecords_ is large enough
-    if (pi >= pathIdxToRecords_.size()) {
-        pathIdxToRecords_.resize(pi + 1);
+    ++subtreeGeneration_;
+    if (!options_.enablePathTrigramIndex || idx >= pathIndices_.size()) return;
+    const uint32_t pi = pathIndices_[idx];
+    while (pi >= pathIdxToRecords_.size()) {
+        appendDirectory(static_cast<uint32_t>(pathIdxToRecords_.size()));
+        pathIdxToRecords_.emplace_back();
     }
-    auto& list = pathIdxToRecords_[pi];
-    auto pos = std::lower_bound(list.begin(), list.end(), idx);
-    list.insert(pos, idx);
+    if (types_[idx] == 0) return;
+    // All callers append to the SoA before publishing the new ID.
+    pathIdxToRecords_[pi].push_back(idx);
+    ++mappedRecords_;
 }
 
 void SearchEngine::removePathTrigramsForRecord(uint32_t idx) {
-    if (!options_.enablePathTrigramIndex) return;
-    if (idx >= pathIndices_.size()) return;
-    uint32_t pi = pathIndices_[idx];
+    ++subtreeGeneration_;
+    if (!options_.enablePathTrigramIndex || idx >= pathIndices_.size()) return;
+    const uint32_t pi = pathIndices_[idx];
     if (pi >= pathIdxToRecords_.size()) return;
     auto& list = pathIdxToRecords_[pi];
     auto pos = std::lower_bound(list.begin(), list.end(), idx);
     if (pos != list.end() && *pos == idx) {
         list.erase(pos);
+        --mappedRecords_;
     }
 }
 
@@ -438,21 +566,16 @@ static uint32_t decodeUTF8(const char* data, size_t len, size_t& pos) {
 
 std::vector<uint64_t> SearchEngine::extractCJKBigrams(const char* data, uint16_t len) {
     std::vector<uint64_t> result;
-    std::vector<uint32_t> cjkChars;
+    uint32_t previous = 0;
     size_t pos = 0;
     while (pos < len) {
-        uint32_t cp = decodeUTF8(data, len, pos);
-        if (isCJKCodepoint(cp)) {
-            cjkChars.push_back(cp);
-        } else {
-            cjkChars.clear();  // break CJK sequence on non-CJK char
+        const uint32_t cp = decodeUTF8(data, len, pos);
+        if (!isCJKCodepoint(cp)) {
+            previous = 0;
+            continue;
         }
-        if (cjkChars.size() >= 2) {
-            uint32_t prev = cjkChars[cjkChars.size() - 2];
-            uint32_t curr = cjkChars[cjkChars.size() - 1];
-            uint64_t bigram = (static_cast<uint64_t>(prev) << 32) | curr;
-            result.push_back(bigram);
-        }
+        if (previous) result.push_back((static_cast<uint64_t>(previous) << 32) | cp);
+        previous = cp;
     }
     // Deduplicate
     std::sort(result.begin(), result.end());
@@ -495,10 +618,6 @@ std::unordered_map<uint64_t, std::vector<uint32_t>> SearchEngine::buildCJKBigram
         for (uint64_t bg : bigrams) {
             index[bg].push_back(i);
         }
-    }
-    // Sort all posting lists
-    for (auto& [bg, list] : index) {
-        std::sort(list.begin(), list.end());
     }
     return index;
 }

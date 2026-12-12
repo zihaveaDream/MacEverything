@@ -1,10 +1,13 @@
+#include "CollectorMetrics.h"
 #include "SearchEngine.h"
+#include "SubtreeRecords.h"
 #include "StringUtils.h"
 #include "IndexWAL.h"
 #include "Logger.h"
 #include <algorithm>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -118,6 +121,8 @@ SearchEngine::MemoryBreakdown SearchEngine::memoryBreakdown() const {
     for (const auto& list : pathIdxToRecords_) {
         m.pathIdxToRecordsBytes += list.capacity() * sizeof(uint32_t);
     }
+    m.pathIdxToRecordsBytes += directoryRuns_.capacity() * sizeof(std::vector<uint32_t>);
+    for (const auto& run : directoryRuns_) m.pathIdxToRecordsBytes += run.capacity() * sizeof(uint32_t);
     m.extensionIndexEntries = extensionIndex_.size();
     m.extensionIndexApproxBytes = stringMapBytes(extensionIndex_);
     m.extensionIndexPostingBytes = postingBytes(extensionIndex_);
@@ -161,19 +166,72 @@ void SearchEngine::appendPinyinInitialsForRecordUnlocked(uint32_t idx, const std
     pinyinInitialsPool_.append(me::mandarinInitialsKey(name));
 }
 
-uint64_t SearchEngine::hashLowerFullPath(std::string_view lowerFullPath) {
-    uint64_t hash = 14695981039346656037ULL;
-    for (unsigned char c : lowerFullPath) {
+namespace {
+uint64_t continuePathHash(uint64_t hash, std::string_view bytes) {
+    for (unsigned char c : bytes) {
         hash ^= c;
         hash *= 1099511628211ULL;
     }
     return hash;
 }
+}
+
+uint64_t SearchEngine::hashLowerFullPath(std::string_view lowerFullPath) {
+    return continuePathHash(14695981039346656037ULL, lowerFullPath);
+}
+
+// Identity lookups and directory ordering must apply the same Unicode
+// folding as indexForPath, including before secondary indices are ready.
+std::string SearchEngine::directoryKey(const StringPool& paths, uint32_t parent) {
+    return me::toLower(paths.str(parent));
+}
+
+uint32_t SearchEngine::rebuildPathIndexUnlocked() {
+    pathIndex_.clear();
+    pathIndexCollisions_.clear();
+    if (!options_.enablePathIndex)
+        return static_cast<uint32_t>(std::count_if(types_.begin(), types_.end(),
+                                                   [](uint8_t type) { return type != 0; }));
+
+    // FNV-1a can resume at the separator. Each interned directory is
+    // folded and hashed once, with exactly the same join as makeFullPath.
+    std::vector<uint64_t> prefixes(pathPool_.entryCount());
+    for (uint32_t i = 0; i < prefixes.size(); ++i) {
+        auto parent = directoryKey(pathPool_, i);
+        if (!parent.empty() && parent.back() != '/') parent.push_back('/');
+        prefixes[i] = hashLowerFullPath(parent);
+    }
+    pathIndex_.reserve(types_.size());
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < types_.size(); ++i) {
+        if (!types_[i]) continue;
+        const auto hash = continuePathHash(prefixes[pathIndices_[i]], namePool_.view(i));
+        auto [it, inserted] = pathIndex_.try_emplace(hash, i);
+        if (inserted) {
+            ++live;
+            continue;
+        }
+        // Only a duplicate or a real hash collision needs a full string.
+        const auto path = makeFullPath(directoryKey(pathPool_, pathIndices_[i]), namePool_.view(i));
+        auto replace = [&](uint32_t& winner) {
+            if (!lowerFullPathMatchesRecordUnlocked(winner, path)) return false;
+            tombstoneAt(winner);
+            winner = i;
+            return true;
+        };
+        if (replace(it->second)) continue;
+        auto& collisions = pathIndexCollisions_[hash];
+        if (std::any_of(collisions.begin(), collisions.end(), replace)) continue;
+        collisions.push_back(i);
+        ++live;
+    }
+    return live;
+}
 
 bool SearchEngine::lowerFullPathMatchesRecordUnlocked(uint32_t idx,
                                                       const std::string& lowerFullPath) const {
     if (idx >= types_.size() || types_[idx] == 0) return false;
-    std::string path = lowerPathStr(pathPool_, pathIndices_[idx]);
+    std::string path = directoryKey(pathPool_, pathIndices_[idx]);
     auto name = namePool_.view(idx);
     std::string full = makeFullPath(path, name);
     return full == lowerFullPath;
@@ -200,7 +258,7 @@ uint32_t SearchEngine::findIndexForLowerPathUnlocked(const std::string& lowerFul
     }
     for (uint32_t i = 0; i < types_.size(); i++) {
         if (types_[i] == 0) continue;
-        std::string path = lowerPathStr(pathPool_, pathIndices_[i]);
+        std::string path = directoryKey(pathPool_, pathIndices_[i]);
         auto name = namePool_.view(i);
         std::string full = makeFullPath(path, name);
         if (full == lowerFullPath) return i;
@@ -263,13 +321,20 @@ void SearchEngine::loadRecords(std::vector<FileRecord>&& records) {
     const size_t n = records.size();
 
     // Build SoA columns from incoming records
-    types_.resize(n);
-    sizes_.resize(n);
-    modTimes_.resize(n);
-    birthTimes_.resize(n);
-    accessTimes_.resize(n);
-    inodes_.resize(n);
-    devIds_.resize(n);
+    // The first live event should not copy every freshly built column.
+    // Use the same bounded allowance as the v6 reader.
+    const auto capacity = n + std::min<size_t>(n / 64, 2048);
+    auto prepare = [&](auto& column) {
+        column.reserve(capacity);
+        column.resize(n);
+    };
+    prepare(types_);
+    prepare(sizes_);
+    prepare(modTimes_);
+    prepare(birthTimes_);
+    prepare(accessTimes_);
+    prepare(inodes_);
+    prepare(devIds_);
     for (size_t i = 0; i < n; i++) {
         types_[i] = records[i].type;
         sizes_[i] = records[i].size;
@@ -280,121 +345,49 @@ void SearchEngine::loadRecords(std::vector<FileRecord>&& records) {
         devIds_[i] = records[i].devId;
     }
 
-    // Build origNamePool_ from original-case names (for v6 persistence)
-    {
-        std::vector<std::string> origNames(n);
-        for (size_t i = 0; i < n; i++) {
-            origNames[i] = records[i].name;
-        }
-        origNamePool_.loadBulk(origNames);
-    }
-
-    // Pre-compute lowercase names into a temporary vector (parallel),
-    // then bulk-load into namePool_ (single-threaded append)
-    std::vector<std::string> tempLowerNames(n);
-    {
-        unsigned numThreads = std::thread::hardware_concurrency();
-        if (numThreads < 1) numThreads = 1;
-        if (numThreads > 32) numThreads = 32;
-        size_t chunkSize = (n + numThreads - 1) / numThreads;
+    // Copy names into their final pool once. Bound temporary case-folded
+    // strings to a block even for multi-million record full scans.
+    size_t bytes = 0;
+    for (const auto& record : records) bytes += record.name.size();
+    origNamePool_.clear();
+    namePool_.clear();
+    const auto nameBytes = bytes + std::min<size_t>(bytes / 64, 128 * 1024);
+    origNamePool_.reserve(nameBytes, capacity);
+    namePool_.reserve(nameBytes, capacity);
+    constexpr size_t blockSize = 32768;
+    std::vector<std::string> lower(std::min(n, blockSize));
+    for (size_t base = 0; base < n; base += blockSize) {
+        const size_t count = std::min(blockSize, n - base);
+        const size_t workers = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8);
+        const size_t stride = std::max<size_t>(2048, (count + workers - 1) / workers);
+        auto fold = [&](size_t start) {
+            for (size_t i = start; i < std::min(count, start + stride); ++i)
+                lower[i] = me::toLower(records[base + i].name);
+        };
         std::vector<std::thread> threads;
-        threads.reserve(numThreads);
-        for (unsigned t = 0; t < numThreads; t++) {
-            size_t start = t * chunkSize;
-            size_t end = std::min(start + chunkSize, n);
-            if (start >= end) break;
-            threads.emplace_back([&records, &tempLowerNames, start, end] {
-                for (size_t i = start; i < end; i++) {
-                    tempLowerNames[i] = me::toLower(records[i].name);
-                }
-            });
-        }
-        for (auto& th : threads) th.join();
+        for (size_t start = stride; start < count; start += stride)
+            threads.emplace_back(fold, start);
+        fold(0);
+        for (size_t i = 0; i < count; ++i) origNamePool_.append(records[base + i].name);
+        for (auto& thread : threads) thread.join();
+        for (size_t i = 0; i < count; ++i) namePool_.append(lower[i]);
     }
-    namePool_.loadBulk(tempLowerNames);
 
     // Path deduplication: intern paths into pathPool_ + pathLookup_
     pathPool_.clear();
     pathLookup_.clear();
     lowerPathLookup_.clear();
-    pathIndices_.resize(n);
+    prepare(pathIndices_);
     for (size_t i = 0; i < n; i++) {
         pathIndices_[i] = internPath(records[i].path);
     }
 
-    // Build pathIndex_ (lowercase full path -> record index)
-    // Parallelize toLower computation, insert into map sequentially
-    unsigned numThreads = std::thread::hardware_concurrency();
-    if (numThreads < 1) numThreads = 1;
-    if (numThreads > 32) numThreads = 32;
-    size_t chunkSize = (n + numThreads - 1) / numThreads;
-    std::vector<std::string> loweredPaths(n);
-    {
-        std::vector<std::thread> pathThreads;
-        pathThreads.reserve(numThreads);
-        for (unsigned t = 0; t < numThreads; t++) {
-            size_t start = t * chunkSize;
-            size_t end = std::min(start + chunkSize, n);
-            if (start >= end) break;
-            pathThreads.emplace_back([this, &loweredPaths, start, end] {
-                for (size_t i = start; i < end; i++) {
-                    uint32_t idx = static_cast<uint32_t>(i);
-                    loweredPaths[i] = makeFullPath(lowerPathStr(pathPool_, pathIndices_[idx]),
-                                                   namePool_.view(idx));
-                }
-            });
-        }
-        for (auto& th : pathThreads) th.join();
-    }
-    uint32_t actualLive = 0;
-    pathIndex_.clear();
-    pathIndexCollisions_.clear();
-    if (options_.enablePathIndex) {
-        pathIndex_.reserve(n);
-        for (size_t i = 0; i < n; i++) {
-            if (types_[i] == 0) continue;
-            setPathIndexUnlocked(loweredPaths[i], static_cast<uint32_t>(i));
-        }
+    ++phase2Epoch_;
+    const uint32_t actualLive = rebuildPathIndexUnlocked();
 
-        // Tombstone orphaned duplicates: records not in pathIndex_ as winners
-        std::vector<bool> isWinner(n, false);
-        for (const auto& [_, idx] : pathIndex_) {
-            isWinner[idx] = true;
-        }
-        for (const auto& [_, list] : pathIndexCollisions_) {
-            for (uint32_t idx : list) isWinner[idx] = true;
-        }
-        for (size_t i = 0; i < n; i++) {
-            if (types_[i] == 0) continue;
-            if (isWinner[i]) {
-                actualLive++;
-            } else {
-                tombstoneAt(static_cast<uint32_t>(i));
-            }
-        }
-    } else {
-        for (size_t i = 0; i < n; i++) {
-            if (types_[i] != 0) actualLive++;
-        }
-    }
-
-    // Build trigram index for fast filename search
-    if (options_.enablePinyinInitials) buildPinyinInitialsPoolFromOrigNames();
-    else pinyinInitialsPool_.clear();
-    buildTrigramIndex();
-    if (options_.enablePinyinInitials) buildPinyinInitialsIndex();
-    else pinyinInitialsTrigramIndex_.clear();
-    // Build path trigram index for fast path-only search
-    if (options_.enablePathTrigramIndex) {
-        buildPathTrigramIndex();
-        rebuildPathIdxToRecords();
-    } else {
-        pathTrigramIndex_.clear();
-        pathIdxToRecords_.clear();
-    }
-    // Build extension index for fast ext: filter queries
-    buildExtensionIndex();
-    cjkBigramIndex_ = buildCJKBigramIndexFromData(types_, namePool_);
+    installSecondaryIndices(buildSecondaryIndices(types_, namePool_, origNamePool_, pathPool_, true));
+    rebuildPathIdxToRecords();
+    phase2Pending_.store(false, std::memory_order_release);
     rebuildRecentCache();
 
     liveCount_.store(actualLive, std::memory_order_relaxed);
@@ -457,83 +450,16 @@ void SearchEngine::loadRecordsV5(std::vector<FileRecord>&& records,
     for (uint32_t i = 0; i < pathPool_.entryCount(); i++) {
         if (pathPool_.isLive(i)) {
             pathLookup_[pathPool_.str(i)] = i;
-            lowerPathLookup_[lowerPathStr(pathPool_, i)] = i;
+            lowerPathLookup_[directoryKey(pathPool_, i)] = i;
         }
     }
 
-    // Build pathIndex_ (lowercase full path -> record index)
-    unsigned numThreads = std::thread::hardware_concurrency();
-    if (numThreads < 1) numThreads = 1;
-    if (numThreads > 32) numThreads = 32;
-    size_t chunkSize = (n + numThreads - 1) / numThreads;
-    std::vector<std::string> loweredPaths(n);
-    {
-        std::vector<std::thread> pathThreads;
-        pathThreads.reserve(numThreads);
-        for (unsigned t = 0; t < numThreads; t++) {
-            size_t start = t * chunkSize;
-            size_t end = std::min(start + chunkSize, n);
-            if (start >= end) break;
-            pathThreads.emplace_back([this, &loweredPaths, start, end] {
-                for (size_t i = start; i < end; i++) {
-                    uint32_t idx = static_cast<uint32_t>(i);
-                    loweredPaths[i] = makeFullPath(lowerPathStr(pathPool_, pathIndices_[idx]),
-                                                   namePool_.view(idx));
-                }
-            });
-        }
-        for (auto& th : pathThreads) th.join();
-    }
-    uint32_t actualLive = 0;
-    pathIndex_.clear();
-    pathIndexCollisions_.clear();
-    if (options_.enablePathIndex) {
-        pathIndex_.reserve(n);
-        for (size_t i = 0; i < n; i++) {
-            if (types_[i] == 0) continue;
-            setPathIndexUnlocked(loweredPaths[i], static_cast<uint32_t>(i));
-        }
+    ++phase2Epoch_;
+    const uint32_t actualLive = rebuildPathIndexUnlocked();
 
-        // Tombstone orphaned duplicates
-        std::vector<bool> isWinner(n, false);
-        for (const auto& [_, idx] : pathIndex_) {
-            isWinner[idx] = true;
-        }
-        for (const auto& [_, list] : pathIndexCollisions_) {
-            for (uint32_t idx : list) isWinner[idx] = true;
-        }
-        for (size_t i = 0; i < n; i++) {
-            if (types_[i] == 0) continue;
-            if (isWinner[i]) {
-                actualLive++;
-            } else {
-                tombstoneAt(static_cast<uint32_t>(i));
-            }
-        }
-    } else {
-        for (size_t i = 0; i < n; i++) {
-            if (types_[i] != 0) actualLive++;
-        }
-    }
-
-    // Build trigram index for fast filename search
-    buildTrigramIndex();
-    if (options_.enablePinyinInitials) {
-        buildPinyinInitialsPoolFromOrigNames();
-        buildPinyinInitialsIndex();
-    } else {
-        pinyinInitialsPool_.clear();
-        pinyinInitialsTrigramIndex_.clear();
-    }
-    if (options_.enablePathTrigramIndex) {
-        buildPathTrigramIndex();
-        rebuildPathIdxToRecords();
-    } else {
-        pathTrigramIndex_.clear();
-        pathIdxToRecords_.clear();
-    }
-    buildExtensionIndex();
-    cjkBigramIndex_ = buildCJKBigramIndexFromData(types_, namePool_);
+    installSecondaryIndices(buildSecondaryIndices(types_, namePool_, origNamePool_, pathPool_, true));
+    rebuildPathIdxToRecords();
+    phase2Pending_.store(false, std::memory_order_release);
     rebuildRecentCache();
 
     liveCount_.store(actualLive, std::memory_order_relaxed);
@@ -546,6 +472,10 @@ void SearchEngine::loadRecordsV5(std::vector<FileRecord>&& records,
 
 FileRecord SearchEngine::getRecord(uint32_t index) const {
     std::shared_lock lock(mutex_);
+    return recordUnlocked(index);
+}
+
+FileRecord SearchEngine::recordUnlocked(uint32_t index) const {
     if (index >= types_.size()) return {};
     FileRecord r;
     r.type = types_[index];
@@ -607,10 +537,10 @@ uint32_t SearchEngine::addRecord(FileRecord&& record) {
     pathIndices_.push_back(pIdx);
     setPathIndexUnlocked(lowerFull, idx);
 
+    addPathTrigramsForRecord(idx);
     if (!phase2Pending_.load(std::memory_order_acquire)) {
         addTrigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
         addPinyinInitialsForRecord(idx);
-        addPathTrigramsForRecord(idx);
         addExtensionForRecord(idx);
         addCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
     }
@@ -654,94 +584,260 @@ bool SearchEngine::removeByPath(const std::string& fullPath) {
     return removeByPathUnlocked(fullPath);
 }
 
-uint32_t SearchEngine::removeByPathPrefix(const std::string& pathPrefix) {
-    std::unique_lock lock(mutex_);
+namespace {
+std::string trimDirectory(std::string path) {
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return path;
+}
 
-    std::string lowerPrefix = me::toLower(pathPrefix);
-    uint32_t removed = 0;
-    auto removeIdx = [&](uint32_t idx, const std::string& lowerFullPath) {
-        if (wal_) {
-            std::string fullPath = makeFullPath(pathPool_.str(pathIndices_[idx]), origNamePool_.str(idx));
-            wal_->append(WALOp::Remove, fullPath);
+bool atOrBelow(std::string_view path, std::string_view root) {
+    return path.starts_with(root) &&
+        (path.size() == root.size() || root == "/" || path[root.size()] == '/');
+}
+}
+
+// Small subtrees use sorted physical IDs. A dense diff or a disabled/incomplete
+// mapping uses a byte per parent and checks the SoA columns in physical order.
+struct SearchEngine::SubtreeSelection {
+    std::vector<uint32_t> ids;
+    std::vector<uint8_t> parents;
+    bool sequential = false;
+    bool dense = false;
+
+    bool contains(uint32_t pi) const { return pi < parents.size() && parents[pi]; }
+};
+
+SearchEngine::SubtreeSelection SearchEngine::selectSubtrees(
+        const std::vector<std::string>& roots, bool exact) const {
+    SubtreeSelection result;
+    const uint32_t pathCount = pathPool_.entryCount();
+    size_t indexedPaths = 0;
+    for (const auto& run : directoryRuns_) indexedPaths += run.size();
+    const bool fallback = !options_.enablePathTrigramIndex || indexedPaths != pathCount ||
+        pathIdxToRecords_.size() != pathCount || mappedRecords_ != liveRecordCount();
+#ifdef ME_COLLECTOR_METRICS
+    ME_COUNT(fallbacks, fallback ? 1 : 0);
+#endif
+    std::vector<uint32_t> directories;
+    size_t estimate = 0;
+    for (const auto& input : roots) {
+        if (input.empty() || input.front() != '/') continue;
+        const auto root = trimDirectory(input);
+        const auto key = me::toLower(root);
+        if (fallback || root == "/") {
+            result.sequential = true;
+            result.parents.resize(pathCount);
+            for (uint32_t pi = 0; pi < pathCount; ++pi) {
+                if (exact ? atOrBelow(pathPool_.view(pi), root) : atOrBelow(directoryKey(pathPool_, pi), key))
+                    result.parents[pi] = 1;
+            }
+            if (root == "/") break;
+            continue;
         }
-        time_t oldModTime = static_cast<time_t>(modTimes_[idx]);
-        removeTrigramsForRecord(idx);
-        removePinyinInitialsForRecord(idx);
-        removePathTrigramsForRecord(idx);
-        removeExtensionForRecord(idx);
-        removeCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
-        erasePathIndexUnlocked(lowerFullPath);
-        tombstoneAt(idx);
-        liveCount_.fetch_sub(1, std::memory_order_relaxed);
-        removeFromRecentCache(idx, oldModTime);
-        removed++;
-    };
-
-    for (uint32_t idx = 0; idx < types_.size(); idx++) {
-        if (types_[idx] == 0) continue;
-        std::string path = makeFullPath(lowerPathStr(pathPool_, pathIndices_[idx]), namePool_.view(idx));
-        if (path.size() >= lowerPrefix.size() &&
-            path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
-            (path.size() == lowerPrefix.size() || path[lowerPrefix.size()] == '/')) {
-            removeIdx(idx, path);
+        // Exact parent and slash-prefixed descendants are two distinct ranges.
+        // A sibling like "/dir-1" can sort between "/dir" and "/dir/child".
+        const std::string descendants = key + "/";
+        for (const auto& run : directoryRuns_) {
+            auto collect = [&](const std::string& prefix, bool children) {
+                auto it = std::lower_bound(run.begin(), run.end(), prefix,
+                    [&](uint32_t pi, const std::string& value) { return directoryKey(pathPool_, pi) < value; });
+                for (; it != run.end(); ++it) {
+                    const auto folded = directoryKey(pathPool_, *it);
+                    if (children ? !folded.starts_with(prefix) : folded != prefix) break;
+                    if (exact && !atOrBelow(pathPool_.view(*it), root)) continue;
+                    directories.push_back(*it);
+                    estimate += pathIdxToRecords_[*it].size();
+                }
+            };
+            collect(key, false);
+            collect(descendants, true);
         }
     }
+    auto scanColumns = [&] {
+        result.sequential = true;
+        result.parents.resize(pathCount);
+        for (uint32_t pi : directories) result.parents[pi] = 1;
+    };
+    if (result.sequential || estimate > types_.size() / 4) {
+        result.dense = estimate > types_.size() / 4;
+        scanColumns();
+    } else {
+        result.ids.reserve(estimate);
+        for (uint32_t pi : directories) {
+            for (const auto id : pathIdxToRecords_[pi]) {
+                if (id >= types_.size() || !types_[id] || pathIndices_[id] != pi) {
+#ifdef ME_COLLECTOR_METRICS
+                    ME_COUNT(fallbacks, 1);
+#endif
+                    scanColumns();
+                    return result;
+                }
+                result.ids.push_back(id);
+            }
+        }
+        if (directories.size() > 1) {
+            std::sort(result.ids.begin(), result.ids.end());
+            result.ids.erase(std::unique(result.ids.begin(), result.ids.end()), result.ids.end());
+        }
+    }
+    return result;
+}
 
-    return removed;
+std::pair<uint32_t, FileRecord> SubtreeRecords::lookup(const SearchEngine& engine, const std::string& path) {
+    const auto lower = me::toLower(path);
+    std::shared_lock lock(engine.mutex_);
+    const auto id = engine.findIndexForLowerPathUnlocked(lower);
+    return {id, engine.recordUnlocked(id)};
+}
+
+bool SubtreeRecords::visit(const SearchEngine& engine, const std::vector<std::string>& roots,
+                           const Visitor& visitor) {
+    std::shared_lock lock(engine.mutex_);
+    const auto generation = engine.subtreeGeneration_;
+    const auto selection = engine.selectSubtrees(roots, true);
+    const size_t count = selection.sequential ? engine.types_.size() : selection.ids.size();
+    constexpr size_t batchSize = 1024;
+    std::vector<std::pair<uint32_t, FileRecord>> batch;
+    batch.reserve(std::min(count, batchSize));
+    for (size_t start = 0; start < count; start += batchSize) {
+        const auto end = std::min(count, start + batchSize);
+#ifdef ME_COLLECTOR_METRICS
+        ME_COUNT(old_records, end - start);
+#endif
+        batch.clear();
+        for (size_t i = start; i < end; ++i) {
+            const auto id = selection.sequential ? static_cast<uint32_t>(i) : selection.ids[i];
+            if (!engine.types_[id]) continue;
+            if (selection.sequential && !selection.contains(engine.pathIndices_[id])) continue;
+            batch.emplace_back(id, engine.recordUnlocked(id));
+        }
+        lock.unlock();
+        for (const auto& [id, record] : batch) {
+            if (!visitor(id, record)) return false;
+        }
+        lock.lock();
+        if (generation != engine.subtreeGeneration_) return false;
+    }
+    return true;
+}
+
+uint32_t SubtreeRecords::removeExact(SearchEngine& engine, const std::string& path, bool* more) {
+    return engine.removeSubtree(path, true, nullptr, more);
+}
+
+uint32_t SearchEngine::removeByPathPrefix(const std::string& pathPrefix) {
+    return removeSubtree(pathPrefix, false);
 }
 
 uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
                                          std::vector<FileRecord>&& freshRecords) {
-    // ── Guard: a subtree rescan must target a real subtree ──
-    // An empty prefix matches every absolute path, and "/" (or an all-slash
-    // string) is the filesystem root. Either would tombstone the entire index,
-    // so a single permission-limited rescan of "/" could wipe a full index.
-    // Refuse such prefixes outright (P0 data-loss protection).
-    auto isRootOrEmptyPrefix = [](const std::string& p) {
-        if (p.empty()) return true;
-        if (p[0] != '/') return true;          // not an absolute subtree path
-        return p.find_first_not_of('/') == std::string::npos; // "/", "//", ...
-    };
-    if (isRootOrEmptyPrefix(pathPrefix)) {
-        LOG_ERROR("SearchEngine", "batchRescanPrefix refused for unsafe prefix '"
-                  << pathPrefix << "' — would tombstone the entire index; aborting rescan");
+    return removeSubtree(pathPrefix, false, &freshRecords);
+}
+
+uint32_t SearchEngine::removeSubtree(const std::string& pathPrefix, bool exact,
+                                     std::vector<FileRecord>* replacements, bool* more) {
+    if (more) *more = false;
+    const auto root = trimDirectory(pathPrefix);
+    // Reject the entire operation, including insertion, for unsafe prefixes.
+    if (root.size() <= 1 || root.front() != '/') {
+        LOG_ERROR("SearchEngine", "Refused to remove an empty, relative or filesystem-root prefix");
         return 0;
     }
-
+    const auto lowerPrefix = me::toLower(root);
+    // Resolve candidates without blocking other readers. A concurrent update
+    // invalidates every saved ID, so repeat under the exclusive lock if needed.
+    auto prepare = [&] {
+        auto scope = selectSubtrees({root}, exact);
+        // Without a full-path index there may be several records for the
+        // root itself. Inspect their original names as well as descendants.
+        if (!options_.enablePathIndex) scope.sequential = true;
+        if (!scope.sequential) {
+            const auto rootId = findIndexForLowerPathUnlocked(lowerPrefix);
+            if (rootId != UINT32_MAX)
+                scope.ids.insert(std::lower_bound(scope.ids.begin(), scope.ids.end(), rootId), rootId);
+        }
+        return scope;
+    };
+    std::shared_lock read(mutex_);
+    const auto generation = subtreeGeneration_;
+    auto selection = prepare();
+    read.unlock();
     std::unique_lock lock(mutex_);
+    if (generation != subtreeGeneration_) selection = prepare();
+    IndexWAL::Batch walBatch(wal_.get());
 
-    // ── Phase 1: Tombstone old records matching prefix ──
-    // Remove trigrams incrementally for each tombstoned record.
-    std::string lowerPrefix = me::toLower(pathPrefix);
     uint32_t removed = 0;
+    size_t logged = 0;
     auto removeIdx = [&](uint32_t idx, const std::string& lowerFullPath) {
         if (wal_) {
             std::string fullPath = makeFullPath(pathPool_.str(pathIndices_[idx]), origNamePool_.str(idx));
             wal_->append(WALOp::Remove, fullPath);
+            logged += 1 + 2 * sizeof(uint32_t) + fullPath.size();
         }
-        removeTrigramsForRecord(idx);
-        removePinyinInitialsForRecord(idx);
-        removePathTrigramsForRecord(idx);
-        removeExtensionForRecord(idx);
-        removeCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
+        time_t oldModTime = static_cast<time_t>(modTimes_[idx]);
+        if (!selection.dense) {
+            removeTrigramsForRecord(idx);
+            removePinyinInitialsForRecord(idx);
+            removePathTrigramsForRecord(idx);
+            removeExtensionForRecord(idx);
+            removeCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
+        }
         erasePathIndexUnlocked(lowerFullPath);
         tombstoneAt(idx);
         liveCount_.fetch_sub(1, std::memory_order_relaxed);
+        if (!replacements) removeFromRecentCache(idx, oldModTime);
         removed++;
     };
 
-    for (uint32_t idx = 0; idx < types_.size(); idx++) {
-        if (types_[idx] == 0) continue;
-        std::string path = makeFullPath(lowerPathStr(pathPool_, pathIndices_[idx]), namePool_.view(idx));
-        if (path.size() >= lowerPrefix.size() &&
-            path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
-            (path.size() == lowerPrefix.size() || path[lowerPrefix.size()] == '/')) {
-            removeIdx(idx, path);
+    const auto count = selection.sequential ? types_.size() : selection.ids.size();
+#ifdef ME_COLLECTOR_METRICS
+    ME_COUNT(old_records, count);
+#endif
+    const uint32_t rootId = selection.sequential && options_.enablePathIndex
+        ? findIndexForLowerPathUnlocked(lowerPrefix) : UINT32_MAX;
+    for (size_t i = 0; i < count; ++i) {
+        const auto idx = selection.sequential ? static_cast<uint32_t>(i) : selection.ids[i];
+        if (idx >= types_.size() || !types_[idx]) continue;
+        const auto pi = pathIndices_[idx];
+        if (selection.sequential && options_.enablePathIndex && idx != rootId && !selection.contains(pi)) continue;
+        const auto lower = makeFullPath(directoryKey(pathPool_, pi), namePool_.view(idx));
+        if (exact ? atOrBelow(makeFullPath(pathPool_.view(pi), origNamePool_.view(idx)), root)
+                  : atOrBelow(lower, lowerPrefix)) removeIdx(idx, lower);
+        // The caller can rotate the WAL only after we release the write
+        // lock. It will resolve a new set of IDs after each such checkpoint.
+        if (more && logged >= 8 * 1024 * 1024) {
+            *more = true;
+            break;
         }
     }
 
-    // ── Phase 2: Add fresh records with incremental trigram insertion ──
-    for (auto& record : freshRecords) {
+    if (selection.dense && removed) {
+        // Erasing a directory one ID at a time repeatedly shifts the same
+        // long postings. Filter each record list once under the original
+        // mutation lock. Path trigrams contain directory IDs, not file IDs.
+        auto dead = [&](uint32_t id) { return id >= types_.size() || !types_[id]; };
+        auto prune = [&](auto& index) {
+            for (auto it = index.begin(); it != index.end();) {
+                std::erase_if(it->second, dead);
+                if (it->second.empty()) it = index.erase(it);
+                else ++it;
+            }
+        };
+        prune(nameTrigramIndex_);
+        prune(pinyinInitialsTrigramIndex_);
+        prune(extensionIndex_);
+        prune(cjkBigramIndex_);
+        mappedRecords_ = 0;
+        for (auto& children : pathIdxToRecords_) {
+            std::erase_if(children, dead);
+            mappedRecords_ += children.size();
+        }
+        ++subtreeGeneration_;
+    }
+    if (!replacements) return removed;
+
+    // Keep removal and insertion under the same lock and preserve WAL order.
+    for (auto& record : *replacements) {
         uint32_t newIdx = static_cast<uint32_t>(types_.size());
         std::string fullPath = makeFullPath(record.path, record.name);
         std::string lower = me::toLower(record.name);
@@ -762,10 +858,10 @@ uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
         namePool_.append(lower);
         pathIndices_.push_back(pIdx);
         setPathIndexUnlocked(me::toLower(fullPath), newIdx);
+        addPathTrigramsForRecord(newIdx);
         if (!phase2Pending_.load(std::memory_order_acquire)) {
             addTrigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
             addPinyinInitialsForRecord(newIdx);
-            addPathTrigramsForRecord(newIdx);
             addExtensionForRecord(newIdx);
             addCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
         }
@@ -776,7 +872,6 @@ uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
         liveCount_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // ── Phase 3: Rebuild recent cache ──
     rebuildRecentCache();
 
     return removed;
@@ -785,27 +880,32 @@ uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
 void SearchEngine::updateByPathUnlocked(const std::string& fullPath, FileRecord&& updated) {
     if (wal_) wal_->append(WALOp::Update, fullPath, updated);
 
-    // Remove old record if exists (case-insensitive lookup)
-    std::string lowerFull = me::toLower(fullPath);
-    uint32_t idx = findIndexForLowerPathUnlocked(lowerFull);
+    const auto lowerFull = me::toLower(fullPath);
+    const uint32_t idx = findIndexForLowerPathUnlocked(lowerFull);
+    const uint32_t newIdx = static_cast<uint32_t>(types_.size());
+    const bool samePath = idx != UINT32_MAX &&
+        origNamePool_.view(idx) == updated.name && pathPool_.view(pathIndices_[idx]) == updated.path;
+    // A metadata-only repair still gets a fresh ID in the original operation
+    // order. Reuse the folded name and overwrite the hash winner before
+    // tombstoning its pool entry. This also retains any collision chain.
+    const auto lower = samePath ? namePool_.str(idx) : me::toLower(updated.name);
+    const auto newFullPath = samePath ? std::string{} : makeFullPath(updated.path, updated.name);
+    const bool pending = phase2Pending_.load(std::memory_order_acquire);
     if (idx != UINT32_MAX) {
-        time_t oldModTime = static_cast<time_t>(modTimes_[idx]);
-        // Clean up trigram index (must happen before tombstoning namePool_)
-        removeTrigramsForRecord(idx);
-        removePinyinInitialsForRecord(idx);
+        const time_t oldModTime = static_cast<time_t>(modTimes_[idx]);
+        if (!pending) {
+            removeTrigramsForRecord(idx);
+            removePinyinInitialsForRecord(idx);
+            removeExtensionForRecord(idx);
+            removeCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
+        }
         removePathTrigramsForRecord(idx);
-        removeExtensionForRecord(idx);
-        removeCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
-        erasePathIndexUnlocked(lowerFull);
+        if (samePath) setPathIndexUnlocked(lowerFull, newIdx);
+        else erasePathIndexUnlocked(lowerFull);
         tombstoneAt(idx);
         liveCount_.fetch_sub(1, std::memory_order_relaxed);
         removeFromRecentCache(idx, oldModTime);
     }
-
-    // Add new record
-    uint32_t newIdx = static_cast<uint32_t>(types_.size());
-    std::string newFullPath = makeFullPath(updated.path, updated.name);
-    std::string lower = me::toLower(updated.name);
 
     // Intern path before moving record
     uint32_t pIdx = internPath(updated.path);
@@ -821,11 +921,11 @@ void SearchEngine::updateByPathUnlocked(const std::string& fullPath, FileRecord&
     pushRecord(std::move(updated));
     namePool_.append(lower);
     pathIndices_.push_back(pIdx);
-    setPathIndexUnlocked(me::toLower(newFullPath), newIdx);
+    if (!samePath) setPathIndexUnlocked(newFullPath == fullPath ? lowerFull : me::toLower(newFullPath), newIdx);
+    addPathTrigramsForRecord(newIdx);
     if (!phase2Pending_.load(std::memory_order_acquire)) {
         addTrigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
         addPinyinInitialsForRecord(newIdx);
-        addPathTrigramsForRecord(newIdx);
         addExtensionForRecord(newIdx);
         addCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
     }
@@ -845,29 +945,40 @@ void SearchEngine::updateByPath(const std::string& fullPath, FileRecord&& update
 void SearchEngine::batchMutate(std::vector<MutationOp>&& ops) {
     if (ops.empty()) return;
 
-    // Apply mutations in chunks, releasing mutex_ between chunks so concurrent
-    // searches aren't blocked for the whole batch during FSEvents storms. Each
-    // op is self-contained, so chunk boundaries stay consistent. 300 keeps the
-    // per-chunk lock hold in the sub-millisecond range while bounding the
-    // re-lock overhead to a fraction of a percent of total batch time.
+    // Yield at the earlier of the operation cap and the elapsed-time
+    // budget. A single operation (including an fsync) is never split.
     constexpr size_t kChunkSize = 300;
     const size_t total = ops.size();
+    ME_COUNT(operations, total);
 
-    for (size_t offset = 0; offset < total; offset += kChunkSize) {
+    for (size_t offset = 0; offset < total;) {
         const size_t end = std::min(offset + kChunkSize, total);
+        ME_TIMESTAMP(requested);
         std::unique_lock lock(mutex_);
-        for (size_t i = offset; i < end; ++i) {
-            auto& op = ops[i];
-            if (op.type == MutationOp::REMOVE) {
-                removeByPathUnlocked(op.path);
-            } else {
-                updateByPathUnlocked(op.path, std::move(op.record));
+        ME_TIMESTAMP(acquired);
+        ME_ELAPSED(lock_wait_ns, requested, acquired);
+        {
+            IndexWAL::Batch walBatch(wal_.get());
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+            while (offset < end) {
+                auto& op = ops[offset++];
+                if (op.type == MutationOp::REMOVE) {
+                    removeByPathUnlocked(op.path);
+                } else {
+                    updateByPathUnlocked(op.path, std::move(op.record));
+                }
+                if (offset < end && std::chrono::steady_clock::now() >= deadline) break;
             }
         }
+        ME_ELAPSED(lock_held_ns, acquired, std::chrono::steady_clock::now());
     }
 }
 
 std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
+    return compactRecordsWithContent(nullptr);
+}
+
+std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecordsWithContent(ContentIndex* content) {
     // ── Phase 1: Snapshot under shared_lock ──
     // Queries continue unblocked during snapshot copy.
     std::vector<uint8_t> snapTypes;
@@ -881,10 +992,14 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     StringPool snapOrigNamePool;
     std::vector<uint32_t> snapPathIndices;
     StringPool snapPathPool;
+    uint64_t generation, epoch;
+    uint32_t live;
     uint32_t snapSize;
     {
         std::shared_lock lock(mutex_);
-        uint32_t live = liveCount_.load(std::memory_order_relaxed);
+        generation = compactionGeneration();
+        epoch = phase2Epoch_;
+        live = liveCount_.load(std::memory_order_relaxed);
         if (live == types_.size()) return {}; // nothing to compact
         snapTypes = types_;
         snapSizes = sizes_;
@@ -907,15 +1022,42 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     // Mutations (addRecord/removeByPath/updateByPath/batchRescanPrefix) continue
     // on the live data; they will be replayed in Phase 3.
     std::unordered_map<uint32_t, uint32_t> remap;
-    remap.reserve(snapSize);
-    std::unordered_map<std::string, uint32_t> snapshotWinners;
+    remap.reserve(live);
+    // Build the final hash table using old IDs first. Duplicates are retired
+    // in the private snapshot; collisions retain distinct full paths.
+    std::unordered_map<uint64_t, uint32_t> cdPathIndex;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> cdPathIndexCollisions;
     if (options_.enablePathIndex) {
-        snapshotWinners.reserve(snapSize);
-        for (size_t i = 0; i < snapSize; i++) {
-            if (snapTypes[i] == 0) continue;
-            std::string fullPathLower = me::toLower(
-                makeFullPath(snapPathPool.view(snapPathIndices[i]), snapOrigNamePool.view(i)));
-            snapshotWinners[std::move(fullPathLower)] = static_cast<uint32_t>(i);
+        cdPathIndex.reserve(live);
+        const auto key = [&](uint32_t i) {
+            return me::toLower(makeFullPath(snapPathPool.view(snapPathIndices[i]),
+                                            snapOrigNamePool.view(i)));
+        };
+        std::vector<uint64_t> prefixes(snapPathPool.entryCount());
+        std::vector<bool> ascii(prefixes.size());
+        for (uint32_t i = 0; i < prefixes.size(); ++i) {
+            auto parent = directoryKey(snapPathPool, i);
+            ascii[i] = std::all_of(parent.begin(), parent.end(), [](unsigned char ch) { return ch < 128; });
+            if (!parent.empty() && parent.back() != '/') parent.push_back('/');
+            prefixes[i] = hashLowerFullPath(parent);
+        }
+        for (uint32_t i = 0; i < snapSize; ++i) {
+            if (!snapTypes[i]) continue;
+            const auto parent = snapPathIndices[i];
+            const auto hash = ascii[parent] ? continuePathHash(prefixes[parent], snapNamePool.view(i))
+                                            : hashLowerFullPath(key(i));
+            auto [it, inserted] = cdPathIndex.try_emplace(hash, i);
+            if (inserted) continue;
+            const auto path = key(i);
+            auto replace = [&](uint32_t& prior) {
+                if (key(prior) != path) return false;
+                snapTypes[prior] = 0;
+                prior = i;
+                return true;
+            };
+            if (replace(it->second)) continue;
+            auto& overflow = cdPathIndexCollisions[hash];
+            if (!std::any_of(overflow.begin(), overflow.end(), replace)) overflow.push_back(i);
         }
     }
 
@@ -926,82 +1068,38 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     std::vector<int64_t> cdAccessTimes;
     std::vector<uint64_t> cdInodes;
     std::vector<int32_t> cdDevIds;
-    cdTypes.reserve(snapSize);
-    cdSizes.reserve(snapSize);
-    cdModTimes.reserve(snapSize);
-    cdBirthTimes.reserve(snapSize);
-    cdAccessTimes.reserve(snapSize);
-    cdInodes.reserve(snapSize);
-    cdDevIds.reserve(snapSize);
+    cdTypes.reserve(live);
+    cdSizes.reserve(live);
+    cdModTimes.reserve(live);
+    cdBirthTimes.reserve(live);
+    cdAccessTimes.reserve(live);
+    cdInodes.reserve(live);
+    cdDevIds.reserve(live);
     StringPool cdNamePool;
     StringPool cdOrigNamePool;
-    StringPool cdPinyinInitialsPool;
     std::vector<uint32_t> cdPathIndices;
-    cdPathIndices.reserve(snapSize);
+    cdPathIndices.reserve(live);
     StringPool cdPathPool;
     std::unordered_map<std::string, uint32_t> cdPathLookup;
     std::unordered_map<std::string, uint32_t> cdLowerPathLookup;
-    std::unordered_map<uint64_t, uint32_t> cdPathIndex;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> cdPathIndexCollisions;
-    if (options_.enablePathIndex) cdPathIndex.reserve(snapSize);
-
-    for (size_t i = 0; i < snapSize; i++) {
+    std::vector<uint32_t> newParents(snapPathPool.entryCount(), UINT32_MAX);
+    for (uint32_t i = 0; i < snapSize; ++i) {
         if (snapTypes[i] == 0) continue;
-        // Skip orphaned duplicates when the full-path index is available.
-        std::string origPath = snapPathPool.str(snapPathIndices[i]);
-        std::string snapName = snapOrigNamePool.str(i);
-        std::string fullPathLower = me::toLower(makeFullPath(origPath, snapName));
-        if (options_.enablePathIndex) {
-            auto winnerIt = snapshotWinners.find(fullPathLower);
-            if (winnerIt == snapshotWinners.end() || winnerIt->second != static_cast<uint32_t>(i)) continue;
-        }
         uint32_t newIdx = static_cast<uint32_t>(cdTypes.size());
         remap[static_cast<uint32_t>(i)] = newIdx;
-        // Intern path into compacted pool
-        uint32_t newPIdx;
-        auto cdPlIt = cdPathLookup.find(origPath);
-        if (cdPlIt != cdPathLookup.end()) {
-            newPIdx = cdPlIt->second;
-        } else {
-            newPIdx = cdPathPool.append(origPath);
-            cdPathLookup[origPath] = newPIdx;
-            cdLowerPathLookup[me::toLower(origPath)] = newPIdx;
-        }
-        if (options_.enablePathIndex) {
-            uint64_t hash = hashLowerFullPath(fullPathLower);
-            auto existing = cdPathIndex.find(hash);
-            if (existing == cdPathIndex.end()) {
-                cdPathIndex[hash] = newIdx;
-            } else {
-                // Compaction visits records in index order, so exact duplicate paths
-                // should keep the last record while true hash collisions go to overflow.
-                uint32_t existingIdx = existing->second;
-                std::string existingPath = makeFullPath(lowerPathStr(cdPathPool, cdPathIndices[existingIdx]),
-                                                        cdNamePool.view(existingIdx));
-                if (existingPath == fullPathLower) {
-                    existing->second = newIdx;
-                } else {
-                    auto& collisions = cdPathIndexCollisions[hash];
-                    bool replaced = false;
-                    for (uint32_t& collisionIdx : collisions) {
-                        std::string collisionPath = makeFullPath(lowerPathStr(cdPathPool, cdPathIndices[collisionIdx]),
-                                                                 cdNamePool.view(collisionIdx));
-                        if (collisionPath == fullPathLower) {
-                            collisionIdx = newIdx;
-                            replaced = true;
-                            break;
-                        }
-                    }
-                    if (!replaced) collisions.push_back(newIdx);
-                }
+        auto& newPIdx = newParents[snapPathIndices[i]];
+        if (newPIdx == UINT32_MAX) {
+            const auto parent = snapPathPool.str(snapPathIndices[i]);
+            auto [it, added] = cdPathLookup.try_emplace(parent, cdPathPool.entryCount());
+            newPIdx = it->second;
+            if (added) {
+                cdPathPool.append(parent);
+                cdLowerPathLookup[me::toLower(parent)] = newPIdx;
             }
         }
         // Copy name from snapshot pool into compacted pool
         cdOrigNamePool.append(snapOrigNamePool.data(i), snapOrigNamePool.length(i));
         cdNamePool.append(snapNamePool.data(i), snapNamePool.length(i));
-        if (options_.enablePinyinInitials) {
-            cdPinyinInitialsPool.append(me::mandarinInitialsKey(snapName));
-        }
         cdPathIndices.push_back(newPIdx);
         cdTypes.push_back(snapTypes[i]);
         cdSizes.push_back(snapSizes[i]);
@@ -1013,20 +1111,18 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     }
     uint32_t cdLiveCount = static_cast<uint32_t>(cdTypes.size());
 
+    for (auto& [hash, id] : cdPathIndex) id = remap.at(id);
+    for (auto& [hash, ids] : cdPathIndexCollisions)
+        for (auto& id : ids) id = remap.at(id);
+
     // Build trigram index, path trigram index, extension index, and recent cache outside any lock
-    auto cdTrigramIndex = buildTrigramIndexFromData(cdTypes, cdNamePool);
-    std::unordered_map<Trigram, std::vector<uint32_t>> cdPinyinInitialsTrigramIndex;
-    if (options_.enablePinyinInitials) {
-        cdPinyinInitialsTrigramIndex = buildTrigramIndexFromData(cdTypes, cdPinyinInitialsPool);
-    }
-    std::unordered_map<Trigram, std::vector<uint32_t>> cdPathTrigramIndex;
+    auto secondary = buildSecondaryIndices(cdTypes, cdNamePool, cdOrigNamePool, cdPathPool, true);
     std::vector<std::vector<uint32_t>> cdPathIdxToRecords;
+    std::vector<std::vector<uint32_t>> cdDirectoryRuns;
     if (options_.enablePathTrigramIndex) {
-        cdPathTrigramIndex = buildPathTrigramIndexFromData(cdPathPool);
         cdPathIdxToRecords = buildPathIdxToRecordsFromData(cdTypes, cdPathIndices, cdPathPool.entryCount());
+        if (!cdPathIdxToRecords.empty()) cdDirectoryRuns.push_back(sortedDirectories(cdPathPool));
     }
-    auto cdExtensionIndex = buildExtensionIndexFromData(cdTypes, cdNamePool);
-    auto cdCJKBigramIndex = buildCJKBigramIndexFromData(cdTypes, cdNamePool);
     auto cdRecentCache = buildRecentCacheFromData(cdTypes, cdModTimes, kRecentCacheSize);
 
     LOG_INFO("SearchEngine", "COW compaction Phase 3: swapping data, compacted "
@@ -1036,8 +1132,18 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     // This lock is held only long enough to move data and replay the small
     // number of mutations that occurred during Phase 2 (~milliseconds).
     {
-        std::unique_lock lock(mutex_);
+        // Neither index is locked during the COW build. Take both at the
+        // ID switch so readers cannot pair old content IDs with new rows.
+        std::unique_lock lock(mutex_, std::defer_lock);
+        std::unique_lock<std::shared_mutex> contentLock;
+        if (content) {
+            contentLock = std::unique_lock(content->mutex_, std::defer_lock);
+            std::lock(lock, contentLock);
+        } else {
+            lock.lock();
+        }
 
+        if (compactionGeneration() != generation || phase2Epoch_ != epoch || types_.size() < snapSize) return {};
         // Move out current (mutated-during-Phase2) state
         auto oldTypes = std::move(types_);
         auto oldSizes = std::move(sizes_);
@@ -1052,8 +1158,6 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         auto oldPathPool = std::move(pathPool_);
         auto oldPathLookup = std::move(pathLookup_);
         auto oldLowerPathLookup = std::move(lowerPathLookup_);
-        pathIndex_.clear();
-        pathIndexCollisions_.clear();
 
         // Install compacted data
         types_ = std::move(cdTypes);
@@ -1065,20 +1169,44 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         devIds_ = std::move(cdDevIds);
         origNamePool_ = std::move(cdOrigNamePool);
         namePool_ = std::move(cdNamePool);
-        pinyinInitialsPool_ = std::move(cdPinyinInitialsPool);
         pathIndices_ = std::move(cdPathIndices);
         pathPool_ = std::move(cdPathPool);
         pathLookup_ = std::move(cdPathLookup);
         lowerPathLookup_ = std::move(cdLowerPathLookup);
-        pathIndex_ = std::move(cdPathIndex);
-        pathIndexCollisions_ = std::move(cdPathIndexCollisions);
-        nameTrigramIndex_ = std::move(cdTrigramIndex);
-        pinyinInitialsTrigramIndex_ = std::move(cdPinyinInitialsTrigramIndex);
-        pathTrigramIndex_ = std::move(cdPathTrigramIndex);
-        pathIdxToRecords_ = std::move(cdPathIdxToRecords);
-        extensionIndex_ = std::move(cdExtensionIndex);
-        cjkBigramIndex_ = std::move(cdCJKBigramIndex);
+        // Free the previous hash tables and posting lists after releasing the lock.
+        pathIndex_.swap(cdPathIndex);
+        pathIndexCollisions_.swap(cdPathIndexCollisions);
+        installSecondaryIndices(std::move(secondary));
+        pathIdxToRecords_.swap(cdPathIdxToRecords);
+        directoryRuns_.swap(cdDirectoryRuns);
+        mappedRecords_ = options_.enablePathTrigramIndex ? cdLiveCount : 0;
+        ++subtreeGeneration_;
         recentCache_ = std::move(cdRecentCache);
+
+        // Delete before appending, or erasing a replaced path removes
+        // the *new* winner from the lookup table. The new pools are ready.
+        phase2Pending_.store(false, std::memory_order_release);
+        // Replay tombstones: compacted records that were removed during Phase 2
+        uint32_t replayedDeletes = 0;
+        {
+            for (const auto& [oldIdx, newIdx] : remap) {
+                if (oldIdx >= oldTypes.size() || oldTypes[oldIdx] != 0) continue;
+                if (newIdx >= types_.size() || types_[newIdx] == 0) continue;
+                std::string path = makeFullPath(directoryKey(pathPool_, pathIndices_[newIdx]),
+                                                namePool_.view(newIdx));
+                removeTrigramsForRecord(newIdx);
+                removePinyinInitialsForRecord(newIdx);
+                removePathTrigramsForRecord(newIdx);
+                removeExtensionForRecord(newIdx);
+                removeCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
+                time_t oldMod = static_cast<time_t>(modTimes_[newIdx]);
+                erasePathIndexUnlocked(path);
+                tombstoneAt(newIdx);
+                removeFromRecentCache(newIdx, oldMod);
+                cdLiveCount--;
+                replayedDeletes++;
+            }
+        }
 
         // Replay new records appended during Phase 2
         uint32_t replayedAdds = 0;
@@ -1112,41 +1240,25 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
             addPathTrigramsForRecord(newIdx);
             addExtensionForRecord(newIdx);
             addCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
+            remap.emplace(static_cast<uint32_t>(i), newIdx);
             cdLiveCount++;
             replayedAdds++;
         }
 
-        // Replay tombstones: compacted records that were removed during Phase 2
-        uint32_t replayedDeletes = 0;
-        if (options_.enablePathIndex) {
-            for (const auto& [oldIdx, newIdx] : remap) {
-                if (oldIdx >= oldTypes.size() || oldTypes[oldIdx] != 0) continue;
-                if (newIdx >= types_.size() || types_[newIdx] == 0) continue;
-                std::string path = makeFullPath(lowerPathStr(pathPool_, pathIndices_[newIdx]),
-                                                namePool_.view(newIdx));
-                removeTrigramsForRecord(newIdx);
-                removePinyinInitialsForRecord(newIdx);
-                removePathTrigramsForRecord(newIdx);
-                removeExtensionForRecord(newIdx);
-                removeCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
-                time_t oldMod = static_cast<time_t>(modTimes_[newIdx]);
-                erasePathIndexUnlocked(path);
-                tombstoneAt(newIdx);
-                removeFromRecentCache(newIdx, oldMod);
-                cdLiveCount--;
-                replayedDeletes++;
-            }
-        }
-
         liveCount_.store(cdLiveCount, std::memory_order_relaxed);
         compactionGen_.fetch_add(1, std::memory_order_relaxed);
+        // File-name queries can resume while content postings are rebuilt.
+        lock.unlock();
+        if (content) {
+            content->remapFileIndicesUnlocked(remap);
+            contentLock.unlock();
+        }
 
         LOG_INFO("SearchEngine", "COW compaction done: replayed " << replayedAdds
                  << " adds, " << replayedDeletes << " deletes, live=" << cdLiveCount);
     }
 
     fullRewriteNeeded_.store(true, std::memory_order_relaxed);
-    phase2Pending_.store(false, std::memory_order_release);
 
     return remap;
 }
@@ -1295,10 +1407,10 @@ void SearchEngine::replayWALEntries(std::vector<WALEntry>&& entries) {
             namePool_.append(lower);
             pathIndices_.push_back(pIdx);
             setPathIndexUnlocked(lowerFull, idx);
+            addPathTrigramsForRecord(idx);
             if (!phase2Pending_.load(std::memory_order_acquire)) {
                 addTrigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
                 addPinyinInitialsForRecord(idx);
-                addPathTrigramsForRecord(idx);
                 addExtensionForRecord(idx);
                 addCJKBigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
             }
@@ -1352,10 +1464,10 @@ void SearchEngine::replayWALEntries(std::vector<WALEntry>&& entries) {
             namePool_.append(lower);
             pathIndices_.push_back(pIdx);
             setPathIndexUnlocked(lowerFull, newIdx);
+            addPathTrigramsForRecord(newIdx);
             if (!phase2Pending_.load(std::memory_order_acquire)) {
                 addTrigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
                 addPinyinInitialsForRecord(newIdx);
-                addPathTrigramsForRecord(newIdx);
                 addExtensionForRecord(newIdx);
                 addCJKBigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
             }

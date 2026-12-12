@@ -1,4 +1,5 @@
 #pragma once
+#include "MacEverything/Core/ContentSearch.h"
 // Part 7: C1 — compactRecords + ContentIndex fileIndex remap
 
 static void runCompactContentIndexTest() {
@@ -84,6 +85,65 @@ static void runCompactContentIndexTest() {
     check(contentIndex->indexedFileCount() == 3, "C1: ContentIndex still has 3 files after IndexPersistence::compact()");
 
     persistence.reset();
+
+    // Every real match is surrounded by a retired ID and a decoy with the
+    // same bytes. Reusing an old candidate after compaction would expose the
+    // decoy or silently lose a result. Use several snippet batches.
+    {
+        constexpr uint32_t count = 96;
+        auto files = std::make_shared<SearchEngine>();
+        auto contents = std::make_shared<ContentIndex>();
+        contents->setExtensions({"txt"});
+        std::vector<FileRecord> rows;
+        std::vector<std::string> expected;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto suffix = std::to_string(i) + ".txt";
+            rows.push_back({"retire-" + suffix, tmpDir, 1, 0, 1});
+            for (const auto& prefix : {"visible-", "decoy-"}) {
+                const auto name = prefix + suffix;
+                std::ofstream(tmpDir + "/" + name) << "same needle";
+                rows.push_back({name, tmpDir, 1, 11, 1});
+            }
+            expected.push_back("visible-" + suffix);
+        }
+        files->loadRecords(std::move(rows));
+        const auto base = tmpDir + "/paired";
+        IndexPersistence paired(files, base + ".bin", base + ".wal",
+                                base + ".pages", base + ".ptable", base + ".v6");
+        paired.setContentIndex(contents);
+        paired.attachWAL();
+        bool prepared = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            prepared &= contents->indexFile(3 * i + 1, tmpDir + "/" + expected[i]);
+            prepared &= files->removeByPath(tmpDir + "/retire-" + std::to_string(i) + ".txt");
+        }
+        check(prepared, "C1: create shifted content candidate IDs");
+        auto verify = [&] {
+            const auto hits = searchFileContents(*files, *contents, "needle", 0);
+            if (hits.size() != expected.size()) return false;
+            for (size_t i = 0; i < hits.size(); ++i)
+                if (hits[i].fileName != expected[i] || hits[i].matchOffset != 5) return false;
+            return true;
+        };
+        check(verify(), "C1: pre-compaction content candidates retain identity and offset");
+        std::atomic<bool> started{false}, stop{false};
+        bool valid = true;
+        std::thread query([&] {
+            started = true;
+            do { valid &= verify(); } while (!stop.load());
+        });
+        while (!started.load()) std::this_thread::yield();
+        paired.fullCompact(meta);
+        stop = true;
+        query.join();
+        check(valid && verify() && files->recordCount() == 2 * count,
+              "C1: content queries survive concurrent compaction without reading decoys");
+        for (const auto& row : files->exportRecords())
+            files->removeByPath(SearchEngine::makeFullPath(row.path, row.name));
+        paired.fullCompact(meta);
+        check(contents->indexedFileCount() == 0 && contents->queryCandidates("needle").empty(),
+              "C1: retiring all IDs also clears the content map");
+    }
     fs::remove_all(tmpDir);
     std::cout << "\n";
 }

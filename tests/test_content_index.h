@@ -13,6 +13,24 @@ static void runContentIndexTests() {
     auto shortTri = ContentIndex::extractTrigrams("ab");
     check(shortTri.empty(), "ContentIndex: extractTrigrams empty for string < 3 chars");
 
+    // Independent first-occurrence oracle across both storage strategies.
+    const std::string mixed = "AbCaBc会议纪要-2026-abcXYZ";
+    for (const size_t n : {3, 4, 11, 31, 32, 33, 97, 512}) {
+        std::string input;
+        while (input.size() < n) input += mixed;
+        input.resize(n);
+        std::vector<Trigram> expected;
+        std::set<Trigram> seen;
+        for (size_t i = 0; i + 2 < n; ++i) {
+            Trigram value = 0;
+            for (size_t j = 0; j < 3; ++j)
+                value = (value << 8) | std::tolower(static_cast<unsigned char>(input[i + j]));
+            if (seen.insert(value).second) expected.push_back(value);
+        }
+        check(ContentIndex::extractTrigrams(input) == expected,
+              "Repeated and mixed UTF-8 trigrams retain first-occurrence order");
+    }
+
     // Test binary file detection
     std::string tmpDir = "/tmp/maceverything_ci_test_" + std::to_string(getpid());
     fs::create_directories(tmpDir);

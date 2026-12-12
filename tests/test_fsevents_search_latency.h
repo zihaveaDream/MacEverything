@@ -11,8 +11,56 @@
 
 #include <signal.h>
 #include <spawn.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
+#include "../MacEverything/Core/EventTrace.h"
 
 extern char** environ;
+
+#ifdef ME_EVENT_TRACE
+// A separate sustained workload follows the 100 independent samples. A
+// child writes at ~100 files/s; the parent measures CPU and drain time.
+static void measureEventBurst(const std::string& root, const SearchEngine& engine,
+                              const std::atomic<unsigned>& notifications) {
+    const auto initialNotifications = notifications.load();
+    auto cpuMs = [] {
+        struct rusage usage {};
+        getrusage(RUSAGE_SELF, &usage);
+        return 1000.0 * (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+             + 0.001 * (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec);
+    };
+    const auto cpuStart = cpuMs();
+    const auto start = std::chrono::steady_clock::now();
+    constexpr unsigned files = 200;
+    const auto number = std::to_string(files);
+    char command[] = R"(i=0; while [ "$i" -lt "$2" ]; do
+        echo burst > "$1/burst_probe_$i.txt" || exit 1
+        i=$((i+1))
+        /bin/sleep 0.01
+    done)";
+    char* argv[] = {(char*)"/bin/sh", (char*)"-c", command, (char*)"burst",
+                    const_cast<char*>(root.c_str()), const_cast<char*>(number.c_str()), nullptr};
+    pid_t writer;
+    int status = 0;
+    const bool written = posix_spawn(&writer, "/bin/sh", nullptr, nullptr, argv, environ) == 0 &&
+        waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    const auto done = std::chrono::steady_clock::now();
+    check(written, "Continuous writer completed");
+    unsigned next = 0;
+    while (written && next < files && std::chrono::steady_clock::now() < done + std::chrono::seconds(5)) {
+        const auto path = root + "/burst_probe_" + std::to_string(next) + ".txt";
+        if (engine.indexForPath(path) != UINT32_MAX) ++next;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto drained = std::chrono::steady_clock::now();
+    std::printf("burst_found=%u burst_pending=%u burst_notifications=%u burst_cpu_ms=%.3f "
+                "burst_write_ms=%.3f burst_drain_ms=%.3f\n",
+                next, files - next, notifications.load() - initialNotifications, cpuMs() - cpuStart,
+                std::chrono::duration<double, std::milli>(done - start).count(),
+                std::chrono::duration<double, std::milli>(drained - done).count());
+    check(next == files, "Continuous writer events converged");
+}
+#endif
 
 static void runFSEventsSearchLatencyTest() {
     std::cout << "========================================\n";
@@ -28,6 +76,7 @@ static void runFSEventsSearchLatencyTest() {
     auto tmpBase = fs::temp_directory_path() / ("me_latency_test_" + std::to_string(getpid()));
     fs::remove_all(tmpBase);
     fs::create_directories(tmpBase);
+    tmpBase = fs::canonical(tmpBase);
 
     // Seed a file so the directory is non-empty (created before monitoring starts)
     { std::ofstream f(tmpBase / "seed.txt"); f << "seed\n"; }
@@ -40,7 +89,13 @@ static void runFSEventsSearchLatencyTest() {
     config.cachePath = cachePath;
     config.logPath = (tmpBase / "logs").string();
 
+#ifdef ME_EVENT_TRACE
+    std::atomic<unsigned> notifications{0};
+#endif
     auto se = std::make_unique<ServiceEngine>(config);
+#ifdef ME_EVENT_TRACE
+    se->onIndexChanged = [&] { ++notifications; };
+#endif
 
     // Full scan first
     dispatch_semaphore_t scanSem = dispatch_semaphore_create(0);
@@ -61,6 +116,7 @@ static void runFSEventsSearchLatencyTest() {
 
     if (!engine) {
         se->shutdown();
+        dispatch_release(scanSem);
         fs::remove_all(tmpBase);
         return;
     }
@@ -69,6 +125,10 @@ static void runFSEventsSearchLatencyTest() {
     // Files must be created from a child process because FileSystemWatcher
     // uses kFSEventStreamCreateFlagIgnoreSelf (events from same PID are dropped).
     std::vector<double> latencies;
+    std::vector<double> returned;
+#ifdef ME_EVENT_TRACE
+    std::cout << "event_latency_ms=" << me::eventTrace::latencyMs() << "\n";
+#endif
     int timeouts = 0;
 
     std::cout << "  Creating " << NUM_FILES << " files via child process, polling every "
@@ -82,8 +142,8 @@ static void runFSEventsSearchLatencyTest() {
         auto t0 = std::chrono::steady_clock::now();
 
         pid_t pid;
-        std::string cmd = "echo probe > " + filePath;
-        char* argv[] = {(char*)"/bin/sh", (char*)"-c", (char*)cmd.c_str(), nullptr};
+        char cmd[] = "echo probe > \"$1\"";
+        char* argv[] = {(char*)"/bin/sh", (char*)"-c", cmd, (char*)"probe", filePath.data(), nullptr};
         int spawnErr = posix_spawn(&pid, "/bin/sh", nullptr, nullptr, argv, environ);
         if (spawnErr != 0) {
             std::cout << "    [error] posix_spawn failed: " << strerror(spawnErr) << "\n";
@@ -91,20 +151,40 @@ static void runFSEventsSearchLatencyTest() {
             continue;
         }
         int status;
-        waitpid(pid, &status, 0);
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            ++timeouts;
+            continue;
+        }
+        const auto written = std::chrono::steady_clock::now();
+        auto previous = written;
+        double longestGap = 0;
 
         // Poll until searchable or timeout
         bool found = false;
         while (true) {
-            auto elapsed = std::chrono::steady_clock::now() - t0;
+            auto poll = std::chrono::steady_clock::now();
+            longestGap = std::max(longestGap, std::chrono::duration<double, std::milli>(poll - previous).count());
+            previous = poll;
+            auto elapsed = poll - t0;
             double elapsedMs = std::chrono::duration<double, std::milli>(elapsed).count();
             if (elapsedMs > TIMEOUT_MS) break;
 
             auto curEngine = se->safeEngine();
             auto results = curEngine->query(fileName, 1);
             if (!results.empty()) {
+                const auto response = std::chrono::steady_clock::now();
+                const auto result = curEngine->getRecord(results.front());
+                if (result.name != fileName || result.path != tmpBase.string() || result.type != 1) break;
                 found = true;
                 latencies.push_back(elapsedMs);
+                returned.push_back(std::chrono::duration<double, std::milli>(response - t0).count());
+                const auto ns = [](auto point) {
+                    return std::chrono::duration_cast<std::chrono::nanoseconds>(point.time_since_epoch()).count();
+                };
+                std::printf("probe file=%s start_ns=%lld child_done_ns=%lld poll_ns=%lld returned_ns=%lld "
+                            "poll_ms=%.6f returned_ms=%.6f max_poll_gap_ms=%.6f\n",
+                            fileName.c_str(), ns(t0), ns(written), ns(poll), ns(response),
+                            elapsedMs, returned.back(), longestGap);
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
@@ -134,6 +214,12 @@ static void runFSEventsSearchLatencyTest() {
 
     if (!latencies.empty()) {
         std::sort(latencies.begin(), latencies.end());
+        std::sort(returned.begin(), returned.end());
+        const double returnedMedian = returned[returned.size() / 2];
+        const double returnedP99 = returned[static_cast<size_t>(returned.size() * 0.99)];
+        std::printf("returned_p50_ms=%.6f returned_p99_ms=%.6f\n", returnedMedian, returnedP99);
+        check(returnedMedian < 600.0, "Median latency through successful query return < 600ms");
+        check(returnedP99 < MAX_ACCEPTABLE_P99_MS, "P99 through successful query return < 1000ms");
         double sum = 0;
         for (double v : latencies) sum += v;
         double mean = sum / latencies.size();
@@ -178,8 +264,14 @@ static void runFSEventsSearchLatencyTest() {
               ("Median latency < 600ms (actual: " + std::to_string((int)median) + "ms)").c_str());
     }
 
+#ifdef ME_EVENT_TRACE
+    const auto burst = std::getenv("ME_EVENT_BURST");
+    if (burst && std::string_view(burst) == "1")
+        measureEventBurst(tmpBase.string(), *engine, notifications);
+#endif
     // ── Cleanup ──
     se->shutdown();
+    dispatch_release(scanSem);
     fs::remove_all(tmpBase);
     std::cout << "\n";
 }

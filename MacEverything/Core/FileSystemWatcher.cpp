@@ -1,5 +1,6 @@
 #include "FileSystemWatcher.h"
 #include "Logger.h"
+#include "EventTrace.h"
 #include <cstring>
 #include <algorithm>
 
@@ -89,7 +90,11 @@ void FileSystemWatcher::startInternal(const std::vector<std::string>& rootPaths,
         &context,
         pathsToWatch,
         sinceEventId,
+#ifdef ME_EVENT_TRACE
+        me::eventTrace::latencyMs() / 1000.0,
+#else
         0.3, // 300ms coalesce latency
+#endif
         kFSEventStreamCreateFlagFileEvents |
         kFSEventStreamCreateFlagNoDefer |
         kFSEventStreamCreateFlagUseCFTypes |
@@ -167,6 +172,9 @@ void FileSystemWatcher::fseventsCallback(
     const FSEventStreamEventFlags eventFlags[],
     const FSEventStreamEventId eventIds[])
 {
+#ifdef ME_EVENT_TRACE
+    me::eventTrace::callbackStart = me::eventTrace::now();
+#endif
     auto* watcher = static_cast<FileSystemWatcher*>(clientCallBackInfo);
 
     // Receipt is not an acknowledgement: asynchronous rescans may still be pending.
@@ -179,7 +187,12 @@ void FileSystemWatcher::fseventsCallback(
 
     CFArrayRef paths = static_cast<CFArrayRef>(eventPaths);
     std::vector<Event> events;
-    events.reserve(numEvents);
+    events.reserve(numEvents + 1);
+    std::vector<std::string> exclusions;
+    {
+        std::lock_guard<std::mutex> lock(watcher->stateMutex_);
+        exclusions = watcher->exclusionPaths_;
+    }
 
     bool historyDone = false;
 
@@ -192,10 +205,27 @@ void FileSystemWatcher::fseventsCallback(
             continue;
         }
 
+        // A dropped stream can cover siblings of the reported path. Preserve
+        // the control marker even if the nominal path is excluded.
+        if (flags & (kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
+                     kFSEventStreamEventFlagEventIdsWrapped)) {
+            watcher->journalTruncated_.store(true, std::memory_order_relaxed);
+            if (watcher->earlyAbortSem_)
+                dispatch_semaphore_signal(static_cast<dispatch_semaphore_t>(watcher->earlyAbortSem_));
+            events.push_back({"", flags, eventIds[i]});
+            continue;
+        }
+
         // Parse path first — needed for exclusion checks below
         CFStringRef cfPath = static_cast<CFStringRef>(CFArrayGetValueAtIndex(paths, static_cast<CFIndex>(i)));
         char pathBuf[PATH_MAX];
-        if (!CFStringGetCString(cfPath, pathBuf, sizeof(pathBuf), kCFStringEncodingUTF8)) continue;
+        if (!cfPath || !CFStringGetCString(cfPath, pathBuf, sizeof(pathBuf), kCFStringEncodingUTF8)) {
+            // A watermark cannot skip an undecodable path. Repair the watched
+            // roots without guessing the affected subtree.
+            watcher->journalTruncated_.store(true, std::memory_order_relaxed);
+            events.push_back({"", flags | kFSEventStreamEventFlagMustScanSubDirs, eventIds[i]});
+            continue;
+        }
 
         std::string pathStr(pathBuf);
 
@@ -205,12 +235,6 @@ void FileSystemWatcher::fseventsCallback(
         if (pathStr.find("/.Trashes/") != std::string::npos) continue;
         if (pathStr.find("/private/var/folders/") != std::string::npos &&
             pathStr.find("/com.apple.") != std::string::npos) continue;
-
-        std::vector<std::string> exclusions;
-        {
-            std::lock_guard<std::mutex> lock(watcher->stateMutex_);
-            exclusions = watcher->exclusionPaths_;
-        }
 
         // Skip events from app's own excluded directories
         // (path is inside an exclusion directory)
@@ -226,10 +250,7 @@ void FileSystemWatcher::fseventsCallback(
 
         // An excluded descendant never makes its ancestor's lost history safe.
         // MustScanSubDirs, dropped events and wrapped IDs all require reconciliation.
-        if (flags & (kFSEventStreamEventFlagMustScanSubDirs |
-                     kFSEventStreamEventFlagUserDropped |
-                     kFSEventStreamEventFlagKernelDropped |
-                     kFSEventStreamEventFlagEventIdsWrapped)) {
+        if (flags & kFSEventStreamEventFlagMustScanSubDirs) {
             watcher->journalTruncated_.store(true, std::memory_order_relaxed);
             if (watcher->earlyAbortSem_) {
                 dispatch_semaphore_signal(static_cast<dispatch_semaphore_t>(watcher->earlyAbortSem_));

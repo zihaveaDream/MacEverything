@@ -29,6 +29,9 @@ private struct SearchContentsHarness: View {
 private final class QueryBridge: MacSearchBridge, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [(String, UInt64)] = []
+    // Deterministically hold each refresh until another notification has
+    // arrived, independent of load or clock resolution on the test machine.
+    let refreshPermit = DispatchSemaphore(value: 0)
 
     var queries: [String] {
         lock.lock()
@@ -53,8 +56,13 @@ private final class QueryBridge: MacSearchBridge, @unchecked Sendable {
     override func queryResults(_ keyword: String, maxResults: UInt32,
                                sessionId: UInt64, databaseID: String) -> [MEFileResult] {
         record(keyword, session: sessionId)
+        var size: UInt64 = 1
+        if keyword == "continuous" {
+            size = UInt64(queries.filter { $0 == keyword }.count)
+            guard refreshPermit.wait(timeout: .now() + 5) == .success else { return [] }
+        }
         return [MEFileResult(name: keyword + ".txt", path: "/tmp/MacEverythingInteractionTests",
-                             type: 1, size: 1, modTime: 0)]
+                             type: 1, size: size, modTime: 0)]
     }
 
     override func queryContent(_ keyword: String, maxResults: UInt32, roots: [String],
@@ -154,10 +162,51 @@ private struct SearchInteractionTests {
 
         first.searchText = "slow"
         await waitFor("slow request started") { bridge.queries.contains("slow") }
+        first.refreshForServiceUpdate()
+        first.refreshForServiceUpdate()
         first.searchText = "latest"
         await waitFor("replacement finishes before the obsolete query") { first.displayItems.first?.name == "latest.txt" }
         try? await Task.sleep(nanoseconds: 300_000_000)
         check(first.displayItems.first?.name == "latest.txt", "late results cannot replace the current query")
+
+        check(bridge.queries.filter { $0 == "slow" }.count == 1 &&
+              bridge.queries.filter { $0 == "latest" }.count == 1,
+              "index notifications during a slow request never replay obsolete text")
+
+        settings.sortField = .size
+        first.searchText = "continuous"
+        await waitFor("continuous request started") { bridge.queries.contains("continuous") }
+        check(first.showsSearchProgress, "initial search waits for the first correct page")
+        for version in 1...3 {
+            first.refreshForServiceUpdate()
+            first.refreshForServiceUpdate()
+            bridge.refreshPermit.signal()
+            await waitFor("only one follow-up query runs per in-flight batch") {
+                bridge.queries.filter { $0 == "continuous" }.count == version + 1
+            }
+            check(first.isSearching && !first.showsSearchProgress &&
+                  first.displayItems.first?.size == UInt64(version),
+                  "completed pages remain visible while later notifications are processed")
+            check(!first.activateSelectedOrFirstResult() && first.selectedItemID == nil,
+                  "Return cannot activate a page awaiting refresh")
+        }
+        bridge.refreshPermit.signal()
+        await waitFor("the final page settles when notifications stop") {
+            !first.isSearching && first.displayItems.first?.size == 4
+        }
+        first.select(first.displayItems[0])
+        first.refreshForServiceUpdate()
+        check(!first.showsSearchProgress && first.selectedItemID != nil, "same-query refresh keeps the selection")
+        first.requestRenameForSelected()
+        check(first.renameRequestedItemID == nil && first.selectedFileURLs().isEmpty,
+              "pending refresh blocks rename and preview even while rows remain visible")
+        first.quickFilter = .files
+        first.onQuickFilterChanged()
+        check(first.displayItems.isEmpty && first.selectedItemID == nil && first.showsSearchProgress,
+              "changing the query options invalidates previous rows and selection")
+        bridge.refreshPermit.signal()
+        first.quickFilter = .all
+        settings.sortField = .relevance
 
         first.searchText = "报告😀"
         check(tab.title == "报告😀", "Chinese and emoji are retained in tab titles")
@@ -239,6 +288,14 @@ private struct SearchInteractionTests {
         await waitFor("switching tabs transfers focus to the visible search field") {
             (window.firstResponder as? HighlightedNSTextView)?.string == "other"
         }
+        let hiddenRequests = bridge.queries.filter { $0 == "from-recent" }.count
+        let visibleRequests = bridge.queries.filter { $0 == "other" }.count
+        NotificationCenter.default.post(name: .searchServiceDidRefresh, object: nil)
+        await waitFor("index updates refresh the selected tab") {
+            bridge.queries.filter { $0 == "other" }.count > visibleRequests && !second.isSearching
+        }
+        check(bridge.queries.filter { $0 == "from-recent" }.count == hiddenRequests,
+              "hidden tabs defer index notifications")
         if let activeField = window.firstResponder as? HighlightedNSTextView {
             activeField.insertText("edited-through-field", replacementRange: NSRange(location: 0, length: (activeField.string as NSString).length))
         }
@@ -250,6 +307,9 @@ private struct SearchInteractionTests {
         selection.firstSelected = true
         await waitFor("switching back restores the original field and query") {
             (window.firstResponder as? HighlightedNSTextView)?.string == "from-recent"
+        }
+        await waitFor("a pending refresh runs only once on tab activation") {
+            bridge.queries.filter { $0 == "from-recent" }.count == hiddenRequests + 1 && !first.isSearching
         }
         let otherInput = NSTextField(frame: NSRect(x: 10, y: 10, width: 180, height: 25))
         contents.addSubview(otherInput)

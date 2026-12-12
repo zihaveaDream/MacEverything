@@ -1,6 +1,7 @@
 // tests/test_wal_crc.h — Part 15: WAL CRC32 Integrity & Size Limit Tests
 
 #pragma once
+#include <random>
 
 inline void runWalCrcTests() {
     std::cout << "╔══════════════════════════════════════════╗\n";
@@ -22,6 +23,31 @@ inline void runWalCrcTests() {
     {
         uint32_t crc = IndexWAL::crc32("", 0);
         check(crc == 0x00000000u, "15.2 CRC32 empty data = 0");
+    }
+
+    // Independent bit-by-bit reference, including unaligned inputs, partial
+    // words, complete 4 KiB blocks and continuation across multiple blocks.
+    {
+        std::mt19937 random(0xC32u);
+        std::vector<uint8_t> bytes(3 * 4096 + 32);
+        for (auto& byte : bytes) byte = static_cast<uint8_t>(random());
+        bool matches = true;
+        for (size_t offset = 0; offset < 16 && matches; ++offset) {
+            const auto* data = bytes.data() + offset;
+            uint32_t crc = 0xFFFFFFFFu;
+            for (size_t len = 1; len <= 3 * 4096 + 16; ++len) {
+                crc ^= data[len - 1];
+                for (int bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0u);
+                if (len % 1024 > 16 && len % 1024 < 1024 - 16) continue;
+                if (IndexWAL::crc32(data, len) != ~crc) {
+                    std::cerr << "CRC32 mismatch at offset " << offset << ", length " << len << '\n';
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        check(matches, "15.2b CRC32 matches bitwise reference at lane and block boundaries");
     }
 
     // --- Test 15.3: IndexWAL write + read with CRC roundtrip ---

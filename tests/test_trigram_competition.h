@@ -297,5 +297,88 @@ static void runTrigramCompetitionTests() {
         check(timing.trigramMs >= 0, "69.12 trigram timing is captured (trigramMs=" + std::to_string(timing.trigramMs) + ")");
     }
 
+    // Common trigrams should fall back to a scan without constructing
+    // an intersection. Preserve partial_sort's ordering across tied cutoffs.
+    {
+        SearchEngine engine;
+        std::vector<FileRecord> rows;
+        for (int i = 0; i < 22000; ++i) {
+            rows.push_back({"binary-" + std::to_string(i) + ".dat", "/dense", 1});
+        }
+        rows.push_back({"only-parent.txt", "/BiNaRy", 1});
+        rows.push_back({"binary", "/short", 1});
+        rows.push_back({"binary-rare", "/dense", 1});
+        rows.push_back({"报告", "/folder", 1});
+        rows.push_back({"bg", "/folder", 1});
+        engine.loadRecords(std::move(rows));
+        check(engine.removeByPath("/dense/binary-99.dat"), "69.13 retire one matching ID");
+        for (const auto& term : {"bi", "binary", "bg"}) {
+            for (uint32_t limit : {0u, 1u, 100u, 10000u}) {
+                // A compound query uses the generic evaluator; all rows are files.
+                auto expected = engine.query(std::string(term) + " file:", limit, false);
+                const auto actual = engine.query(term, limit);
+                check(!expected.empty() && actual == expected,
+                      std::string("69.13 ordered equality with the full matcher: ") + term +
+                      " limit=" + std::to_string(limit));
+            }
+        }
+        QueryTimingInfo timing;
+        auto rare = engine.query("binary-rare", 100, true, timing);
+        check(rare == std::vector<uint32_t>{22002} && timing.usedTrigram,
+              "69.14 skewed postings find a rare trailing item");
+        const auto all = engine.query("binary", 0);
+        check(all.size() == 22002 && all.front() == 22001 && all.back() == 22000,
+              "69.15 full match ranks first and parent-only match last");
+        check(engine.query("bg", 0) == std::vector<uint32_t>{22004, 22003},
+              "69.16 pinyin-only hit follows exact filename");
+    }
+
+    // The rare suffix has four postings. Only three contain every
+    // trigram, and only two contain the actual substring. The parent
+    // match must still be unioned before ranking and applying limits.
+    {
+        SearchEngine engine;
+        std::vector<FileRecord> rows = {
+            {"ABCDEFZ", "/short", 1}, {"x-abcdefz", "/long", 1},
+            {"abcdef-efz", "/gap", 1}, {"efz", "/suffix", 1},
+            {"parent-only", "/ABCDEFZ", 1}
+        };
+        addDummyRecords(rows, 256, "abcdef-");
+        engine.loadRecords(std::move(rows));
+        for (uint32_t limit : {0u, 1u, 2u}) {
+            QueryTimingInfo timing;
+            auto ids = engine.query("AbCdEfZ", limit, true, timing);
+            check(timing.usedTrigram && timing.candidates == 4 &&
+                  ids == engine.query("AbCdEfZ", limit, false) &&
+                  ids.size() == (limit ? limit : 3u),
+                  "69.17 rare name and parent matches, limit=" + std::to_string(limit));
+        }
+        check(engine.removeByPath("/short/ABCDEFZ"), "69.18 remove rare exact match");
+        QueryTimingInfo timing;
+        auto ids = engine.query("abcdefz", 0, true, timing);
+        check(timing.usedTrigram && timing.candidates == 3 &&
+              ids == std::vector<uint32_t>{1, 4}, "69.19 skip retired candidate");
+        engine.addRecord({std::string(40, 'x') + "abcdefz", "/long", 1});
+        ids = engine.query("abcdefz", 0, true, timing);
+        check(timing.usedTrigram && timing.candidates == 4 && ids.size() == 3 &&
+              ids == engine.query("abcdefz", 0, false), "69.20 long candidate fallback");
+    }
+
+    // Repeated trigrams are set members. A matching pinyin key can
+    // belong to a record outside every corresponding name posting.
+    {
+        SearchEngine engine;
+        std::vector<FileRecord> rows = {
+            {"hyjybghyjy", "/literal", 1}, {"会议纪要报告会议纪要", "/initials", 1},
+            {"hyjybghy", "/incomplete", 1}
+        };
+        addDummyRecords(rows, 128, "hyjybgh-");
+        engine.loadRecords(std::move(rows));
+        QueryTimingInfo timing;
+        auto ids = engine.query("hyjybghyjy", 0, true, timing);
+        check(timing.usedTrigram && timing.candidates == 3 &&
+              ids == std::vector<uint32_t>{0, 1}, "69.21 repeated trigrams and pinyin union");
+    }
+
     std::cout << "  Part 69 summary: " << localPassed << " passed, " << localFailed << " failed\n";
 }

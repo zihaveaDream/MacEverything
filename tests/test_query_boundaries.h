@@ -56,6 +56,9 @@ static void runQueryBoundaryTests() {
     check(rawCaseRegex && rawCaseRegex->mode == MatchMode::REGEX && rawCaseRegex->caseSensitive
         && rawCaseRegex->text == "Alpha|Beta", "case-sensitive raw regex consumes its whole expression");
     check(me::toLower("ÄBC") == "äbc", "Unicode lowercase uses real CoreFoundation");
+    check(me::toLower("/Users/Projects/会议纪要-AZ.Txt") == "/users/projects/会议纪要-az.txt",
+          "ASCII case folding preserves ideographs in full paths");
+    check(me::toLower("数据-ÄBC.txt") == "数据-äbc.txt", "Mixed-script paths keep Unicode case mappings");
     check(me::normalizeNFC("e\xCC\x81") == "é", "Unicode normalization uses real CoreFoundation");
 
     // Calendar arithmetic must recompute DST at BOTH boundaries.

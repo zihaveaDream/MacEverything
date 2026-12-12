@@ -250,9 +250,15 @@ struct HighlightedSearchField: NSViewRepresentable {
             textView.needsDisplay = true
         }
 
-        // Handle focus
-        textView.focusRequested = acceptsFocus && isFocused.wrappedValue
-        textView.focusIfRequested()
+        // Resigning clears the AppKit request synchronously; the binding is
+        // updated on the next run-loop turn. A result refresh in that window
+        // must not resubmit the last request and steal another field's focus.
+        let request = acceptsFocus && isFocused.wrappedValue
+        if request != context.coordinator.lastFocusRequest {
+            context.coordinator.lastFocusRequest = request
+            textView.focusRequested = request
+            textView.focusIfRequested()
+        }
     }
 
     // MARK: - Coordinator
@@ -261,6 +267,7 @@ struct HighlightedSearchField: NSViewRepresentable {
         var parent: HighlightedSearchField
         weak var textView: NSTextView?
         var isUpdatingFromSwiftUI = false
+        var lastFocusRequest = false
 
         init(_ parent: HighlightedSearchField) {
             self.parent = parent

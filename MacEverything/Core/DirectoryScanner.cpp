@@ -1,3 +1,4 @@
+#include "CollectorMetrics.h"
 #include "DirectoryScanner.h"
 #include "Logger.h"
 #include <sys/attr.h>
@@ -6,11 +7,14 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
+#include <strings.h>
+#include <cctype>
 #include <cerrno>
 #include <memory>
 #include <sys/stat.h>
 #include <fnmatch.h>
 #include <algorithm>
+#include <system_error>
 
 static constexpr size_t ATTR_BUF_SIZE = 1 * 1024 * 1024; // 1 MB per-thread buffer
 
@@ -23,9 +27,9 @@ bool pathContainsOrEquals(const std::string& parent, const std::string& child) {
         parentLen--;
     }
     if (parentLen == 1 && parent[0] == '/') return !child.empty() && child[0] == '/';
-    if (child.size() == parentLen && child.compare(0, parentLen, parent) == 0) return true;
+    if (child.size() == parentLen && child.compare(0, parentLen, parent, 0, parentLen) == 0) return true;
     return child.size() > parentLen &&
-           child.compare(0, parentLen, parent) == 0 &&
+           child.compare(0, parentLen, parent, 0, parentLen) == 0 &&
            child[parentLen] == '/';
 }
 
@@ -101,21 +105,24 @@ void DirectoryScanner::scan(const std::string& rootPath) {
 }
 
 void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const ScanConfig& config) {
+    ME_COUNT(scan_starts, 1);
     // Reset state so scanner can be reused across multiple scans
     const auto roots = normalizedRootPaths(rootPaths);
     config_ = config;
     if (config_.systemAllowedPaths.empty()) {
         config_.systemAllowedPaths = systemAllowedPathsForRoots(roots);
     }
-    done_.store(false, std::memory_order_relaxed);
+    preparePatterns();
     cancelled_.store(false, std::memory_order_relaxed);
-    activeTasks_.store(0, std::memory_order_relaxed);
+
     {
         std::lock_guard<std::mutex> lock(dedupMutex_);
         visitedDirs_.clear();
     }
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
+        activeTasks_ = 0;
+        stopping_ = false;
         while (!workQueue_.empty()) workQueue_.pop();
     }
     threadResults_.clear();
@@ -128,18 +135,14 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
     rootIdentities_.clear();
     failedPaths_.clear();
 
-    unsigned numThreads = std::thread::hardware_concurrency();
-    if (numThreads < 4) numThreads = 4;
-    if (numThreads > 32) numThreads = 32;
-    if (config_.maxThreads > 0) numThreads = std::max(1u, std::min(numThreads, config_.maxThreads));
-
+    const unsigned hardware = std::clamp(std::thread::hardware_concurrency(), 4u, 32u);
+    workerLimit_ = std::min(hardware, config_.maxThreads ? config_.maxThreads : 8u);
     LOG_INFO("Scanner", "Scanning from " << rootPaths.size() << " root(s)"
-        << " (using " << numThreads << " threads)");
+        << " (up to " << workerLimit_ << " threads)");
 
-    threadResults_.resize(numThreads);
-    for (auto& v : threadResults_) {
-        v.reserve(4096);
-    }
+    // Slots must stay stable while newly dispatched workers start writing.
+    threadResults_.resize(workerLimit_);
+    workers_.reserve(workerLimit_ - 1);
 
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
@@ -158,30 +161,44 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
             if (!tryVisitDirectory(rootStat.st_dev, rootStat.st_ino)) continue;
             workQueue_.push(rootPath);
         }
+        dispatchAvailableLocked();
     }
 
-    std::vector<std::thread> threads;
-    threads.reserve(numThreads);
-    for (unsigned i = 0; i < numThreads; i++) {
-        threads.emplace_back(&DirectoryScanner::workerThread, this, static_cast<int>(i));
+    workerThread(0);
+    {
+        std::lock_guard lock(queueMutex_);
+        stopping_ = true; // no worker may add a thread while we join them
     }
-
     queueCV_.notify_all();
-
-    for (auto& t : threads) {
-        t.join();
-    }
+    for (auto& worker : workers_) worker.join();
+    workers_.clear();
     // A mount can disappear or be replaced while enumeration is running.
     for (const auto& root : rootIdentities_) {
         struct stat current;
         if (stat(root.first.c_str(), &current) != 0 ||
             current.st_dev != root.second.dev || current.st_ino != root.second.ino) {
             recordFailure(root.first);
+            // Unreadable children preserve old rows; a replaced root also
+            // invalidates new rows observed under a different identity.
+            for (auto& rows : threadResults_) {
+                std::erase_if(rows, [&](const FileRecord& record) {
+                    return pathContainsOrEquals(root.first, record.path) ||
+                           (record.inode == root.second.ino && record.devId == root.second.dev &&
+                            (record.path == "/" ? "/" : record.path + "/") + record.name == root.first);
+                });
+            }
         }
     }
 }
 
 std::vector<FileRecord> DirectoryScanner::takeResults() {
+    if (!threadResults_.empty() &&
+        std::all_of(threadResults_.begin() + 1, threadResults_.end(),
+                    [](const auto& rows) { return rows.empty(); })) {
+        auto rows = std::move(threadResults_.front());
+        threadResults_.clear();
+        return rows;
+    }
     std::vector<FileRecord> merged;
     size_t total = 0;
     for (auto& v : threadResults_) total += v.size();
@@ -197,52 +214,55 @@ std::vector<FileRecord> DirectoryScanner::takeResults() {
     return merged;
 }
 
-void DirectoryScanner::workerThread(int threadIndex) {
-    auto buffer = std::make_unique<char[]>(ATTR_BUF_SIZE);
+void DirectoryScanner::dispatchAvailableLocked() {
+    if (stopping_ || isCancelled() || workQueue_.empty()) return;
+    // A single root or a chain of one-child directories needs no new threads.
+    if (workers_.empty() && workQueue_.size() == 1) return;
+    const size_t idle = workers_.size() + 1 - activeTasks_;
+    const size_t target = std::min(workerLimit_, workQueue_.size() + activeTasks_);
+    for (size_t i = 0; i < std::min(idle, workQueue_.size()); ++i) queueCV_.notify_one();
+    while (workers_.size() + 1 < target) {
+        try {
+            workers_.emplace_back(&DirectoryScanner::workerThread, this,
+                                  static_cast<int>(workers_.size() + 1));
+        } catch (const std::system_error&) {
+            // The caller and existing workers can always drain the queue.
+            workerLimit_ = workers_.size() + 1;
+            break;
+        }
+    }
+}
 
+void DirectoryScanner::workerThread(int threadIndex) {
+    // getattrlistbulk fills the bytes that we consume. Do not fault in and
+    // zero a whole MiB for a directory containing only a few entries.
+    std::unique_ptr<char[]> buffer;
     for (;;) {
         std::string dirPath;
-
         {
-            std::unique_lock<std::mutex> lock(queueMutex_);
+            std::unique_lock lock(queueMutex_);
             queueCV_.wait(lock, [this] {
-                return !workQueue_.empty()
-                    || isCancelled()
-                    || (activeTasks_.load(std::memory_order_acquire) == 0 && workQueue_.empty());
+                return stopping_ || isCancelled() || !workQueue_.empty() || !activeTasks_;
             });
-
-            if (isCancelled()) {
-                done_ = true;
-                queueCV_.notify_all();
-                return;
-            }
-
-            if (workQueue_.empty() && activeTasks_.load(std::memory_order_acquire) == 0) {
-                done_ = true;
-                queueCV_.notify_all();
-                return;
-            }
-
-            if (done_) return;
-
+            if (stopping_ || isCancelled() || workQueue_.empty()) return;
             dirPath = std::move(workQueue_.front());
             workQueue_.pop();
-            // INVARIANT: activeTasks_ is incremented inside queueMutex_ (before
-            // popping work), and decremented outside the lock (after scanDirectory
-            // returns and any new work has been pushed under queueMutex_). This
-            // ensures the termination condition (activeTasks_==0 && workQueue_.empty())
-            // cannot fire while discoverable work remains.
-            activeTasks_.fetch_add(1, std::memory_order_acq_rel);
+            ++activeTasks_;
         }
 
+        if (!buffer) buffer.reset(new char[ATTR_BUF_SIZE]);
         scanDirectory(dirPath, buffer.get(), threadIndex);
 
-        activeTasks_.fetch_sub(1, std::memory_order_acq_rel);
-        queueCV_.notify_all();
+        // Enqueue children before releasing the parent. Check for quiescence
+        // under the same lock that protects waiters from missed wakeups.
+        std::lock_guard lock(queueMutex_);
+        if ((--activeTasks_ == 0 && workQueue_.empty()) || isCancelled())
+            queueCV_.notify_all();
     }
 }
 
 void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, int threadIndex) {
+    ME_COUNT(directory_opens, 1);
     if (isCancelled()) return;
 
     int dirfd = open(dirPath.c_str(), O_RDONLY | O_DIRECTORY);
@@ -271,9 +291,22 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                         | ATTR_CMN_FILEID;
     attrList.fileattr = ATTR_FILE_DATALENGTH;
 
-    // Collect subdirectories locally, then batch-push to work queue
-    // to reduce queueMutex_ contention (one lock per batch, not per directory).
+    // Keep only one batch of unsubmitted children per worker. An early
+    // handoff lets siblings run while a wide parent is still being read.
+    constexpr size_t batchSize = 64;
     std::vector<std::string> pendingDirs;
+    auto submit = [&] {
+        if (pendingDirs.empty()) return;
+        std::lock_guard lock(queueMutex_);
+        if (isCancelled() || stopping_) return;
+        for (auto& dir : pendingDirs) workQueue_.push(std::move(dir));
+        pendingDirs.clear();
+        dispatchAvailableLocked();
+    };
+    std::string childPath = dirPath;
+    if (childPath.back() != '/') childPath.push_back('/');
+    const auto prefixLength = childPath.size();
+    const bool systemParent = !config_.includeSystem && isSystemFilteredPath(dirPath);
 
     for (;;) {
         if (isCancelled()) break;
@@ -288,8 +321,10 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
             break;
         }
 
+        uint64_t files = 0, dirs = 0, links = 0, others = 0;
         char* entry = buffer;
         for (int i = 0; i < retcount; i++) {
+            if ((i % batchSize) == 0 && isCancelled()) break;
             char* field = entry;
 
             // 1. Entry length
@@ -388,85 +423,80 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                 continue;
             }
 
-            std::string childPath = dirPath;
-            if (childPath.back() != '/') childPath += '/';
-            childPath += name;
-
-            // Process entry
-            if (objtype == VDIR) {
-                // Skip cross-mount directories (autofs, devfs, NFS, etc.)
-                // These can block indefinitely on open() or produce irrelevant results.
+            std::string_view filename(name);
+            const bool directory = objtype == VDIR;
+            // Never turn an inaccessible nested mount into an observed deletion.
+            if (directory && config_.restrictToRootDevice) {
+                childPath.resize(prefixLength);
+                childPath.append(filename);
                 if (!isAllowedDevice(childPath, devid)) {
-                    // A nested mount hides the original directory contents; absence
-                    // from this scan does not mean those cached records were deleted.
                     recordFailure(childPath);
                     entry = nextEntry;
                     continue;
                 }
-
-                if (shouldExclude(childPath, name, true)) {
+            }
+            if (excludedName(filename, directory)) {
+                entry = nextEntry;
+                continue;
+            }
+            // A new system-filtered component can only end in these names.
+            const bool checkSystem = !config_.includeSystem &&
+                (systemParent || filename == "Caches" || filename == "System" ||
+                 filename == "var" || filename.front() == '.');
+            if (directory || checkSystem || !config_.excludedPaths.empty() ||
+                !config_.hardExcludedPaths.empty()) {
+                if (!directory || !config_.restrictToRootDevice) {
+                    childPath.resize(prefixLength);
+                    childPath.append(filename);
+                }
+                if (excludedPath(childPath, checkSystem)) {
                     entry = nextEntry;
                     continue;
                 }
-
-                if (tryVisitDirectory(devid, fileid)) {
-                    // Detect .app bundles — record as type 5, skip recursion
-                    size_t nameLen = strlen(name);
-                    bool isAppBundle = (nameLen > 4 &&
-                        name[nameLen-4] == '.' &&
-                        tolower(name[nameLen-3]) == 'a' &&
-                        tolower(name[nameLen-2]) == 'p' &&
-                        tolower(name[nameLen-1]) == 'p');
-
-                    if (!isAppBundle || config_.includeAppBundleContents) {
-                        pendingDirs.push_back(std::move(childPath));
-                    }
-
-                    stats_.dirCount.fetch_add(1, std::memory_order_relaxed);
-                    threadResults_[threadIndex].push_back({name, dirPath,
-                        static_cast<uint8_t>(isAppBundle ? 5 : 2),
-                        0, modtime.tv_sec, crtime.tv_sec, acctime.tv_sec,
-                        fileid, static_cast<int32_t>(devid)});
-                }
-            } else if (objtype == VREG) {
-                if (shouldExclude(childPath, name, false)) {
-                    entry = nextEntry;
-                    continue;
-                }
-                stats_.fileCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 1, static_cast<uint64_t>(datalength), modtime.tv_sec, crtime.tv_sec, acctime.tv_sec, fileid, static_cast<int32_t>(devid)});
-            } else if (objtype == VLNK) {
-                if (shouldExclude(childPath, name, false)) {
-                    entry = nextEntry;
-                    continue;
-                }
-                stats_.symlinkCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 3, 0, modtime.tv_sec, crtime.tv_sec, acctime.tv_sec, fileid, static_cast<int32_t>(devid)});
-            } else {
-                if (shouldExclude(childPath, name, false)) {
-                    entry = nextEntry;
-                    continue;
-                }
-                stats_.otherCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 4, 0, modtime.tv_sec, crtime.tv_sec, acctime.tv_sec, fileid, static_cast<int32_t>(devid)});
             }
 
+            uint8_t type;
+            if (directory) {
+                // An explicitly queued child root still has a directory
+                // record in the parent, but must never be enumerated twice.
+                const bool discovered = tryVisitDirectory(devid, fileid);
+                if (!discovered && std::none_of(rootIdentities_.begin(), rootIdentities_.end(),
+                    [&](const auto& root) {
+                        return root.first == childPath && root.second == InodeKey{devid, fileid};
+                    })) {
+                    entry = nextEntry;
+                    continue;
+                }
+                const bool bundle = filename.size() > 4 &&
+                    strcasecmp(name + filename.size() - 4, ".app") == 0;
+                if (discovered && (!bundle || config_.includeAppBundleContents)) {
+                    pendingDirs.push_back(childPath);
+                    if (pendingDirs.size() >= batchSize) submit();
+                }
+                type = bundle ? 5 : 2;
+                ++dirs;
+            } else if (objtype == VREG) {
+                type = 1;
+                ++files;
+            } else if (objtype == VLNK) {
+                type = 3;
+                ++links;
+            } else {
+                type = 4;
+                ++others;
+            }
+            threadResults_[threadIndex].push_back({std::string(filename), dirPath, type,
+                type == 1 ? static_cast<uint64_t>(datalength) : 0,
+                modtime.tv_sec, crtime.tv_sec, acctime.tv_sec, fileid, static_cast<int32_t>(devid)});
             entry = nextEntry;
         }
+        if (files) stats_.fileCount.fetch_add(files, std::memory_order_relaxed);
+        if (dirs) stats_.dirCount.fetch_add(dirs, std::memory_order_relaxed);
+        if (links) stats_.symlinkCount.fetch_add(links, std::memory_order_relaxed);
+        if (others) stats_.otherCount.fetch_add(others, std::memory_order_relaxed);
+        submit();
     }
-
     close(dirfd);
-
-    // Batch-push all discovered subdirectories in a single lock acquisition
-    if (!pendingDirs.empty()) {
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            for (auto& dir : pendingDirs) {
-                workQueue_.push(std::move(dir));
-            }
-        }
-        queueCV_.notify_all();
-    }
 }
 
 bool DirectoryScanner::tryVisitDirectory(dev_t dev, uint64_t ino) {
@@ -475,42 +505,60 @@ bool DirectoryScanner::tryVisitDirectory(dev_t dev, uint64_t ino) {
     return visitedDirs_.insert(key).second;
 }
 
-bool DirectoryScanner::shouldExclude(const std::string& fullPath,
-                                     const std::string& name,
-                                     bool isDirectory) const {
+void DirectoryScanner::preparePatterns() {
+    asciiPatterns_.clear();
+    remainingPatterns_.clear();
+    for (const auto& pattern : config_.excludedPatterns) {
+        if (pattern.empty()) continue;
+        const bool suffix = pattern.front() == '*';
+        auto literal = pattern.substr(suffix ? 1 : 0);
+        if (literal.find_first_of("*?[\\") != std::string::npos ||
+            !std::all_of(literal.begin(), literal.end(), [](unsigned char c) { return c < 128; })) {
+            remainingPatterns_.push_back(pattern);
+            continue;
+        }
+        for (char& c : literal) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        asciiPatterns_.push_back({std::move(literal), suffix});
+    }
+}
+
+bool DirectoryScanner::excludedName(std::string_view name, bool isDirectory) const {
+    if (!config_.includeHidden && name.front() == '.') return true;
+    if (config_.excludedPatterns.empty()) return false;
+    const bool ascii = !asciiPatterns_.empty() &&
+        std::all_of(name.begin(), name.end(), [](unsigned char c) { return c < 128; });
+    if (ascii) {
+        for (const auto& pattern : asciiPatterns_) {
+            const size_t len = pattern.text.size();
+            if (pattern.suffix ? name.size() < len : name.size() != len) continue;
+            const auto tail = name.substr(name.size() - len);
+            if (std::equal(tail.begin(), tail.end(), pattern.text.begin(),
+                           [](unsigned char c, char lower) { return std::tolower(c) == lower; }))
+                return true;
+        }
+    }
+    // name points to the NUL-terminated ATTR_CMN_NAME in this attribute batch.
+    for (const auto& pattern : ascii ? remainingPatterns_ : config_.excludedPatterns) {
+        if (pattern.empty()) continue;
+        if (fnmatch(pattern.c_str(), name.data(), FNM_CASEFOLD) == 0 ||
+            (isDirectory && pattern == name)) return true;
+    }
+    return false;
+}
+
+bool DirectoryScanner::excludedPath(const std::string& fullPath, bool checkSystem) const {
     for (const auto& excluded : config_.hardExcludedPaths) {
         if (pathContainsOrEquals(excluded, fullPath)) return true;
     }
-    if (!config_.includeHidden && !name.empty() && name[0] == '.') {
-        return true;
-    }
-
-    if (!config_.includeSystem &&
-        isSystemFilteredPath(fullPath) &&
-        !hasSystemAllowedPath(config_, fullPath)) {
-        return true;
-    }
-
+    if (checkSystem && isSystemFilteredPath(fullPath) &&
+        !hasSystemAllowedPath(config_, fullPath)) return true;
     for (const auto& excluded : config_.excludedPaths) {
         if (excluded.empty()) continue;
         if (fullPath == excluded) return true;
         if (fullPath.size() > excluded.size() &&
             fullPath.compare(0, excluded.size(), excluded) == 0 &&
-            fullPath[excluded.size()] == '/') {
-            return true;
-        }
+            fullPath[excluded.size()] == '/') return true;
     }
-
-    for (const auto& pattern : config_.excludedPatterns) {
-        if (pattern.empty()) continue;
-        if (fnmatch(pattern.c_str(), name.c_str(), FNM_CASEFOLD) == 0) {
-            return true;
-        }
-        if (isDirectory && pattern == name) {
-            return true;
-        }
-    }
-
     return false;
 }
 
